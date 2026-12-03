@@ -1,0 +1,412 @@
+mod import;
+mod model;
+mod output;
+mod review;
+
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Multipart, Path, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use model::{Account, Cadence, Category, Period, ResultRow};
+use output::Report;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+const MAX_FILE: usize = 24 * 1024 * 1024;
+const MAX_SESSIONS: usize = 6;
+
+#[derive(Clone, Default)]
+struct App(Arc<Mutex<VecDeque<Session>>>);
+
+struct Session {
+    id: String,
+    report: Arc<Report>,
+}
+
+#[derive(Debug)]
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn bad(error: impl std::fmt::Display) -> Self {
+        Self(StatusCode::BAD_REQUEST, error.to_string())
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        eprintln!("{error}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "원장 처리 중 오류가 발생했습니다.".into(),
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    message: String,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(ErrorBody { message: self.1 }),
+        )
+            .into_response()
+    }
+}
+
+type Api<T> = std::result::Result<T, ApiError>;
+
+#[derive(Serialize)]
+struct ReviewResponse<'a> {
+    id: &'a str,
+    company: &'a str,
+    start: String,
+    end: String,
+    latest: Option<String>,
+    coverage: &'a [String],
+    zero: usize,
+    rows: Vec<RowResponse<'a>>,
+    balances: Vec<AccountBalance>,
+}
+
+#[derive(Serialize)]
+struct RowResponse<'a> {
+    key: String,
+    account: &'static str,
+    account_code: &'static str,
+    vendor_code: &'a str,
+    name: &'a str,
+    category: u8,
+    balance: i64,
+    buckets: [i64; 4],
+    reason: &'a str,
+}
+
+#[derive(Serialize)]
+struct AccountBalance {
+    account: &'static str,
+    amount: i64,
+}
+
+fn show_report(id: &str, report: &Report) -> Response {
+    let rows = report
+        .rows
+        .iter()
+        .map(|row| RowResponse {
+            key: row.vendor.key(),
+            account: row.vendor.account.name(),
+            account_code: row.vendor.account.code(),
+            vendor_code: &row.vendor.code,
+            name: &row.vendor.name,
+            category: row.category as u8,
+            balance: row.balance,
+            buckets: row.buckets,
+            reason: &row.reason,
+        })
+        .collect();
+    let info = ReviewResponse {
+        id,
+        company: &report.company,
+        start: report.period.start.to_string(),
+        end: report.period.end.to_string(),
+        latest: report.latest.map(|latest| latest.to_string()),
+        coverage: &report.coverage,
+        zero: report.zero,
+        rows,
+        balances: Account::ALL
+            .into_iter()
+            .map(|a| AccountBalance {
+                account: a.name(),
+                amount: report.balances[&a],
+            })
+            .collect(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(info)).into_response()
+}
+
+struct Upload {
+    ledger: Vec<u8>,
+    openings: Vec<u8>,
+    period: Period,
+}
+
+async fn read_upload(mut form: Multipart) -> Result<Upload> {
+    let mut ledger = None;
+    let mut openings = None;
+    let mut period = None;
+    let mut cadence = None;
+    while let Some(field) = form
+        .next_field()
+        .await
+        .context("업로드를 읽을 수 없습니다.")?
+    {
+        match field.name().unwrap_or_default() {
+            "ledger" | "openings" => {
+                let is_ledger = field.name() == Some("ledger");
+                let bytes = field
+                    .bytes()
+                    .await
+                    .context("엑셀 파일을 읽을 수 없습니다.")?;
+                ensure!(
+                    !bytes.is_empty() && bytes.len() <= MAX_FILE,
+                    "엑셀 파일은 하나당 24MB 이하여야 합니다."
+                );
+                let slot = if is_ledger {
+                    &mut ledger
+                } else {
+                    &mut openings
+                };
+                ensure!(
+                    slot.replace(bytes.to_vec()).is_none(),
+                    "같은 입력 파일을 두 번 지정했습니다."
+                );
+            }
+            "period" => {
+                let value = field.text().await?;
+                ensure!(value.len() <= 10, "마감월을 확인하세요.");
+                period = Some(value);
+            }
+            "cadence" => {
+                let value = field.text().await?;
+                cadence = Some(match value.as_str() {
+                    "monthly" => Cadence::Monthly,
+                    "quarterly" => Cadence::Quarterly,
+                    "half_yearly" => Cadence::HalfYearly,
+                    "annually" => Cadence::Annually,
+                    _ => bail!("확인 주기를 선택하세요."),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(Upload {
+        ledger: ledger.context("계정별 원장 파일을 선택하세요.")?,
+        openings: openings.context("거래처별 초기이월 파일을 선택하세요.")?,
+        period: Period::parse(
+            &period.context("마감월을 선택하세요.")?,
+            cadence.unwrap_or(Cadence::Monthly),
+        )?,
+    })
+}
+
+async fn analyze(State(app): State<App>, form: Multipart) -> Api<Response> {
+    let upload = read_upload(form).await.map_err(ApiError::bad)?;
+    let report = tokio::task::spawn_blocking(move || {
+        import::parse(upload.ledger, upload.openings, upload.period).map(Report::from)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad(format_args!("{e:#}")))?;
+    let id = Uuid::new_v4().simple().to_string();
+    let response = show_report(&id, &report);
+    let mut sessions = app.0.lock().map_err(ApiError::internal)?;
+    sessions.push_back(Session {
+        id,
+        report: Arc::new(report),
+    });
+    if sessions.len() > MAX_SESSIONS {
+        sessions.pop_front();
+    }
+    Ok(response)
+}
+
+fn find_report(app: &App, id: &str) -> Api<Arc<Report>> {
+    let sessions = app.0.lock().map_err(ApiError::internal)?;
+    sessions
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| Arc::clone(&s.report))
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "검토 세션이 종료됐습니다. 엑셀을 다시 분석하세요.".into(),
+            )
+        })
+}
+
+#[derive(Deserialize)]
+struct Selection {
+    keys: Vec<String>,
+}
+
+fn selected<'a>(report: &'a Report, selection: &Selection) -> Api<Vec<&'a ResultRow>> {
+    let keys: BTreeSet<_> = selection.keys.iter().map(String::as_str).collect();
+    if keys.is_empty() || keys.len() > report.rows.len() {
+        return Err(ApiError::bad("출력할 거래처원장을 선택하세요."));
+    }
+    let found: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|r| keys.contains(r.vendor.key().as_str()))
+        .collect();
+    if found.len() != keys.len() {
+        return Err(ApiError::bad(
+            "선택한 거래처원장을 현재 검토에서 찾을 수 없습니다.",
+        ));
+    }
+    Ok(found)
+}
+
+fn encoded_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() * 3);
+    use std::fmt::Write as _;
+    for b in name.as_bytes().iter().copied() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn download(bytes: Vec<u8>, name: &str) -> Api<Response> {
+    let disposition = HeaderValue::from_str(&format!(
+        "attachment; filename=\"vendor-ledgers.xlsx\"; filename*=UTF-8''{}",
+        encoded_filename(name)
+    ))
+    .map_err(ApiError::internal)?;
+    Response::builder()
+        .header(
+            header::CONTENT_TYPE,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .body(Body::from(bytes))
+        .map_err(ApiError::internal)
+}
+
+async fn audit_workbook(
+    State(app): State<App>,
+    Path((id, group)): Path<(String, String)>,
+) -> Api<Response> {
+    let report = find_report(&app, &id)?;
+    let (anomaly, label) = match group.as_str() {
+        "typed" => (false, "유형별 거래처원장"),
+        "anomaly" => (true, "이상거래 거래처원장"),
+        _ => return Err(ApiError::bad("결과 엑셀 유형을 확인하세요.")),
+    };
+    let name = format!("{label}_{}.xlsx", report.period.end.format("%Y-%m"));
+    let bytes = tokio::task::spawn_blocking(move || {
+        let rows: Vec<_> = report
+            .rows
+            .iter()
+            .filter(|r| (r.category == Category::Review) == anomaly)
+            .collect();
+        output::excel(&report, &rows, Some(label))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    download(bytes, &name)
+}
+
+async fn ledger_workbook(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(selection): Json<Selection>,
+) -> Api<Response> {
+    let report = find_report(&app, &id)?;
+    let (bytes, name) = tokio::task::spawn_blocking(move || {
+        let chosen = selected(&report, &selection)?;
+        let first = &chosen[0].vendor;
+        let stem = if chosen.iter().all(|r| r.vendor.code == first.code) {
+            let vendor: String = first
+                .name
+                .chars()
+                .take(42)
+                .map(|ch| {
+                    if ch.is_control()
+                        || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+                    {
+                        '_'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            format!("{}_{}_거래처원장", first.code, vendor)
+        } else {
+            "선택_거래처원장".into()
+        };
+        let name = format!("{stem}_{}.xlsx", report.period.end.format("%Y-%m"));
+        Ok::<_, ApiError>((
+            output::excel(&report, &chosen, None).map_err(ApiError::internal)?,
+            name,
+        ))
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    download(bytes, &name)
+}
+
+async fn print_ledgers(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(selection): Json<Selection>,
+) -> Api<Response> {
+    let report = find_report(&app, &id)?;
+    let chosen = selected(&report, &selection)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(output::print_html(&report, &chosen)),
+    )
+        .into_response())
+}
+
+async fn index() -> Html<&'static str> {
+    Html(include_str!("../web/index.html"))
+}
+
+async fn styles() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../web/app.css"),
+    )
+}
+
+async fn script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/app.js"),
+    )
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let addr: SocketAddr = std::env::var("LEDGER_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:3000".into())
+        .parse()
+        .context("LEDGER_BIND 주소 형식이 올바르지 않습니다.")?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("{addr} 주소에서 앱을 시작할 수 없습니다."))?;
+    let router = Router::new()
+        .route("/", get(index))
+        .route("/app.css", get(styles))
+        .route("/app.js", get(script))
+        .route(
+            "/api/review",
+            post(analyze).layer(DefaultBodyLimit::max(2 * MAX_FILE + 64 * 1024)),
+        )
+        .route("/api/review/{id}/workbook/{group}", get(audit_workbook))
+        .route("/api/review/{id}/ledgers", post(ledger_workbook))
+        .route("/api/review/{id}/print", post(print_ledgers))
+        .with_state(App::default());
+    println!("거래처 원장 대조 앱 · http://{addr}");
+    axum::serve(listener, router).await?;
+    Ok(())
+}

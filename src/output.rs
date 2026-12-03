@@ -1,0 +1,704 @@
+use crate::import::cell_text;
+use crate::model::*;
+use crate::review::review;
+use anyhow::Result;
+use calamine::Data;
+use chrono::NaiveDate;
+use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Url, Workbook, Worksheet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+pub struct Report {
+    pub company: String,
+    pub period: Period,
+    pub latest: Option<NaiveDate>,
+    pub coverage: Vec<String>,
+    pub balances: BTreeMap<Account, i64>,
+    pub rows: Vec<ResultRow>,
+    pub zero: usize,
+    ledger: RawBook,
+    openings: RawBook,
+}
+
+impl From<Input> for Report {
+    fn from(input: Input) -> Self {
+        let count = input.vendors.len();
+        let mut rows: Vec<_> = input
+            .vendors
+            .into_iter()
+            .filter_map(|vendor| review(vendor, input.period.end))
+            .collect();
+        rows.sort_by(|a, b| {
+            (a.category, a.vendor.account)
+                .cmp(&(b.category, b.vendor.account))
+                .then_with(|| b.balance.unsigned_abs().cmp(&a.balance.unsigned_abs()))
+                .then_with(|| a.vendor.code.cmp(&b.vendor.code))
+        });
+        Self {
+            company: input.company,
+            period: input.period,
+            latest: input.latest,
+            coverage: input.coverage,
+            balances: input.account_balances,
+            zero: count - rows.len(),
+            rows,
+            ledger: input.ledger,
+            openings: input.openings,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Opening,
+    Transaction,
+    Month,
+    Cumulative,
+}
+
+struct Line<'a> {
+    date: Option<NaiveDate>,
+    memo: &'a str,
+    debit: i64,
+    credit: i64,
+    balance: Option<i64>,
+    kind: LineKind,
+}
+
+fn totals<'a>(lines: &mut Vec<Line<'a>>, month: (i64, i64), cumulative: (i64, i64)) {
+    lines.push(Line {
+        date: None,
+        memo: "[ 월     계 ]",
+        debit: month.0,
+        credit: month.1,
+        balance: None,
+        kind: LineKind::Month,
+    });
+    lines.push(Line {
+        date: None,
+        memo: "[ 누     계 ]",
+        debit: cumulative.0,
+        credit: cumulative.1,
+        balance: None,
+        kind: LineKind::Cumulative,
+    });
+}
+
+fn ledger_lines(vendor: &Vendor) -> Vec<Line<'_>> {
+    let mut lines = Vec::with_capacity(vendor.transactions.len() + 25);
+    let mut balance = vendor.opening;
+    let mut cumulative = vendor.account.opening_columns(balance);
+    if balance != 0 {
+        lines.push(Line {
+            date: None,
+            memo: "전기이월",
+            debit: cumulative.0,
+            credit: cumulative.1,
+            balance: Some(balance),
+            kind: LineKind::Opening,
+        });
+    }
+    let mut current = None;
+    let mut month = (0, 0);
+    for tx in &vendor.transactions {
+        let when = month_index(tx.date);
+        if current.is_some_and(|p| p != when) {
+            totals(&mut lines, month, cumulative);
+            month = (0, 0);
+        }
+        current = Some(when);
+        balance += vendor.account.change(tx.debit, tx.credit);
+        month.0 += tx.debit;
+        month.1 += tx.credit;
+        cumulative.0 += tx.debit;
+        cumulative.1 += tx.credit;
+        lines.push(Line {
+            date: Some(tx.date),
+            memo: &tx.memo,
+            debit: tx.debit,
+            credit: tx.credit,
+            balance: Some(balance),
+            kind: LineKind::Transaction,
+        });
+    }
+    if current.is_some() {
+        totals(&mut lines, month, cumulative);
+    }
+    lines
+}
+
+const HEADERS: [&str; 5] = ["날짜", "적요", "차변", "대변", "잔액"];
+const MONEY: &str = "#,##0;[Red]-#,##0;0";
+const GRAY: u32 = 0xD4D4D4;
+const INK: u32 = 0x173232;
+
+fn sheet_name(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\') || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    for count in 1.. {
+        let suffix = if count == 1 {
+            String::new()
+        } else {
+            format!(" {count}")
+        };
+        let budget = 31 - suffix.len();
+        let mut len = 0;
+        let stem: String = clean
+            .trim_matches(['\'', ' '])
+            .chars()
+            .take_while(|c| {
+                len += c.len_utf16();
+                len <= budget
+            })
+            .collect();
+        let name = format!("{}{suffix}", stem.trim_end_matches(['\'', ' ']));
+        if used.insert(name.to_lowercase()) {
+            return name;
+        }
+    }
+    unreachable!()
+}
+
+fn local_url(sheet: &str, cell: &str, text: &str) -> Url {
+    Url::new(format!("internal:'{}'!{cell}", sheet.replace('\'', "''"))).set_text(text)
+}
+
+fn ledger_sheet(
+    ws: &mut Worksheet,
+    report: &Report,
+    row: &ResultRow,
+    raw: Option<(&[String], &[String])>,
+) -> Result<()> {
+    let vendor = &row.vendor;
+    let title = Format::new()
+        .set_font_name("돋움체")
+        .set_font_size(19)
+        .set_align(FormatAlign::Center)
+        .set_align(FormatAlign::VerticalCenter);
+    let text = Format::new()
+        .set_font_name("바탕체")
+        .set_font_size(9)
+        .set_align(FormatAlign::VerticalCenter);
+    let centered = text.clone().set_align(FormatAlign::Center);
+    let right = text.clone().set_align(FormatAlign::Right).set_shrink();
+    let header = centered
+        .clone()
+        .set_font_name("돋움체")
+        .set_background_color(Color::RGB(GRAY))
+        .set_border_top(FormatBorder::Medium)
+        .set_border_bottom(FormatBorder::Medium)
+        .set_border_right(FormatBorder::Thin);
+    let wrapped = text.clone().set_text_wrap();
+    let number = right.clone().set_num_format(MONEY);
+    let month = text
+        .clone()
+        .set_border_top(FormatBorder::Thin)
+        .set_background_color(Color::RGB(GRAY));
+    let cumulative = text
+        .clone()
+        .set_border_bottom(FormatBorder::Medium)
+        .set_background_color(Color::RGB(GRAY));
+    let total_text = [month, cumulative];
+    let total_number = total_text
+        .clone()
+        .map(|f| f.set_align(FormatAlign::Right).set_num_format(MONEY));
+
+    for (i, width) in [7., 32., 17., 17., 22.].into_iter().enumerate() {
+        ws.set_column_width(i as u16, width)?;
+    }
+    ws.set_screen_gridlines(false);
+    ws.merge_range(0, 0, 0, 4, "거래처 원장(내용)", &title)?;
+    ws.set_row_height(0, 24.15)?;
+    ws.merge_range(2, 0, 2, 4, &report.period.label(), &centered)?;
+    ws.merge_range(5, 0, 5, 1, &format!("회사명 : {}", report.company), &text)?;
+    ws.write_string_with_format(
+        6,
+        1,
+        format!(
+            "계정과목 : [{}]{}",
+            vendor.account.code(),
+            vendor.account.name()
+        ),
+        &text,
+    )?;
+    ws.merge_range(
+        6,
+        2,
+        6,
+        4,
+        &format!("거래처 : [{}] {}", vendor.code, vendor.name),
+        &right,
+    )?;
+    ws.set_row_height(7, 3)?;
+    for (i, col) in HEADERS.into_iter().enumerate() {
+        ws.write_string_with_format(8, i as u16, col, &header)?;
+    }
+    let lines = ledger_lines(vendor);
+    for (i, line) in lines.iter().enumerate() {
+        let target = 9 + i as u32;
+        ws.set_row_height(target, 16.1)?;
+        if let Some(date) = line.date {
+            ws.write_string_with_format(target, 0, date.format("%m-%d").to_string(), &centered)?;
+        }
+        let subtotal = match line.kind {
+            LineKind::Month => Some(0),
+            LineKind::Cumulative => Some(1),
+            _ => None,
+        };
+        if let Some(k) = subtotal {
+            ws.write_blank(target, 0, &total_text[k])?;
+            ws.write_string_with_format(target, 1, line.memo, &total_text[k])?;
+            ws.write_blank(target, 4, &total_text[k])?;
+        } else {
+            ws.write_string_with_format(target, 1, line.memo, &wrapped)?;
+            let units: usize = line
+                .memo
+                .chars()
+                .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                .sum();
+            if units > 28 {
+                ws.set_row_height(target, (units.div_ceil(28) as f64 * 11.0 + 3.0).min(150.0))?;
+            }
+        }
+        for (col, amount) in [(2, line.debit), (3, line.credit)] {
+            let format = subtotal.map_or(&number, |k| &total_number[k]);
+            if amount != 0 {
+                ws.write_number_with_format(target, col, amount as f64, format)?;
+            } else if subtotal.is_some() {
+                ws.write_blank(target, col, format)?;
+            }
+        }
+        if let Some(value) = line.balance {
+            ws.write_number_with_format(target, 4, value as f64, &number)?;
+        }
+    }
+    if let Some((_, openings)) = raw {
+        ws.set_column_width(6, 24)?;
+        ws.write_url(0, 6, local_url("요약", "A1", "← 요약"))?;
+        if let Some(source) = vendor.opening_source {
+            ws.write_url(
+                2,
+                6,
+                local_url(
+                    &openings[source.sheet],
+                    &format!("A{}", source.row),
+                    "원본 초기이월",
+                ),
+            )?;
+        }
+    }
+    ws.set_freeze_panes(9, 0)?;
+    ws.set_paper_size(9);
+    ws.set_portrait();
+    ws.set_print_fit_to_pages(1, 0);
+    ws.set_print_center_horizontally(true);
+    ws.set_print_area(0, 0, 8 + lines.len() as u32, 4)?;
+    ws.set_repeat_rows(5, 8)?;
+    Ok(())
+}
+
+fn workbook_sheet(wb: &mut Workbook, named: &str, raw: &RawSheet) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name(named)?;
+    let width = [14., 42., 16., 36., 18., 18., 18.];
+    for (i, size) in width
+        .iter()
+        .enumerate()
+        .take(raw.rows.first().map_or(0, Vec::len))
+    {
+        ws.set_column_width((i + raw.col_offset) as u16, *size)?;
+    }
+    let signed = Format::new().set_num_format(MONEY);
+    let date = Format::new().set_num_format("yyyy-mm-dd hh:mm");
+    for (i, row) in raw.rows.iter().enumerate() {
+        let target_row = (i + raw.row_offset) as u32;
+        for (j, cell) in row.iter().enumerate() {
+            let col = (j + raw.col_offset) as u16;
+            match cell {
+                Data::Empty => {}
+                Data::String(text) if text.is_empty() => {}
+                Data::String(text) => {
+                    ws.write_string(target_row, col, text)?;
+                }
+                Data::Int(n) => {
+                    ws.write_number_with_format(target_row, col, *n as f64, &signed)?;
+                }
+                Data::Float(n) => {
+                    ws.write_number_with_format(target_row, col, *n, &signed)?;
+                }
+                Data::Bool(b) => {
+                    ws.write_boolean(target_row, col, *b)?;
+                }
+                Data::DateTime(dt) => {
+                    ws.write_number_with_format(target_row, col, dt.as_f64(), &date)?;
+                }
+                other => {
+                    ws.write_string(target_row, col, cell_text(other))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn workbook_summary(
+    ws: &mut Worksheet,
+    report: &Report,
+    scope: &str,
+    chosen: &[&ResultRow],
+    names: &[String],
+    raw_ledger: &[String],
+    raw_openings: &[String],
+) -> Result<()> {
+    let title = Format::new()
+        .set_font_size(18)
+        .set_bold()
+        .set_font_color(Color::RGB(INK));
+    let header = Format::new()
+        .set_bold()
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(INK));
+    let number = Format::new().set_num_format(MONEY);
+    let info = Format::new().set_font_color(Color::RGB(0x566666));
+    ws.set_screen_gridlines(false);
+    for (i, width) in [24., 16., 14., 34., 17., 18., 18., 18., 17., 54.]
+        .into_iter()
+        .enumerate()
+    {
+        ws.set_column_width(i as u16, width)?;
+    }
+    ws.merge_range(0, 0, 0, 9, scope, &title)?;
+    ws.merge_range(
+        1,
+        0,
+        1,
+        9,
+        &format!(
+            "{}  ·  {}  ·  원장 마지막 거래일 {}  ·  잔액 0원 제외 {}건",
+            report.company,
+            report.period.label(),
+            report.latest.map_or("없음".into(), |d| d.to_string()),
+            report.zero
+        ),
+        &info,
+    )?;
+    let mut top = 2;
+    for note in &report.coverage {
+        ws.merge_range(top, 0, top, 9, note, &info)?;
+        top += 1;
+    }
+    if let Some(name) = raw_ledger.first() {
+        ws.write_url(top, 0, local_url(name, "A1", "원본원장 보기"))?;
+    }
+    if let Some(name) = raw_openings.first() {
+        ws.write_url(top, 3, local_url(name, "A1", "원본 초기이월 보기"))?;
+    }
+    top += 2;
+    ws.write_row_with_format(
+        top,
+        0,
+        ["유형", "외상매출금", "외상매입금", "미지급금", "대상 건수"],
+        &header,
+    )?;
+    for category in Category::ALL {
+        if (category == Category::Review) != (scope == "이상거래 거래처원장") {
+            continue;
+        }
+        top += 1;
+        ws.write_string(top, 0, category.name())?;
+        let mut count = 0;
+        for (i, account) in Account::ALL.into_iter().enumerate() {
+            let n = chosen
+                .iter()
+                .filter(|r| r.vendor.account == account && r.category == category)
+                .count();
+            ws.write_number(top, i as u16 + 1, n as f64)?;
+            count += n;
+        }
+        ws.write_number(top, 4, count as f64)?;
+    }
+    top += 2;
+    ws.write_row_with_format(
+        top,
+        0,
+        [
+            "유형",
+            "계정과목",
+            "코드",
+            "거래처",
+            "기초이월 잔액",
+            "직전월 이전분",
+            "직전월분",
+            "마감월분",
+            "최종 잔액",
+            "분류 근거",
+        ],
+        &header,
+    )?;
+    ws.set_freeze_panes(top + 1, 0)?;
+    ws.autofilter(top, 0, top + chosen.len() as u32, 9)?;
+    for (i, row) in chosen.iter().enumerate() {
+        let r = top + i as u32 + 1;
+        ws.write_row(
+            r,
+            0,
+            [
+                row.category.name(),
+                row.vendor.account.name(),
+                &row.vendor.code,
+            ],
+        )?;
+        ws.write_url(r, 3, local_url(&names[i], "A1", &row.vendor.name))?;
+        for (k, value) in row.buckets.iter().copied().chain([row.balance]).enumerate() {
+            ws.write_number_with_format(r, 4 + k as u16, value as f64, &number)?;
+        }
+        ws.write_string(r, 9, &row.reason)?;
+    }
+    Ok(())
+}
+
+fn evidence_sheet(
+    wb: &mut Workbook,
+    chosen: &[&ResultRow],
+    raw_ledger: &[String],
+    raw_openings: &[String],
+) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("잔액_확인근거")?;
+    ws.set_screen_gridlines(false);
+    let header = Format::new()
+        .set_bold()
+        .set_background_color(Color::RGB(INK))
+        .set_font_color(Color::White);
+    let won = Format::new().set_num_format(MONEY);
+    for (i, width) in [17., 14., 31., 16., 44., 18., 18., 48., 20.]
+        .into_iter()
+        .enumerate()
+    {
+        ws.set_column_width(i as u16, width)?;
+    }
+    ws.write_row_with_format(
+        0,
+        0,
+        [
+            "계정과목",
+            "코드",
+            "거래처",
+            "날짜",
+            "적요",
+            "발생·정산액",
+            "미정산 금액",
+            "대응 근거",
+            "원본 행",
+        ],
+        &header,
+    )?;
+    ws.set_freeze_panes(1, 0)?;
+    let mut target = 1;
+    for row in chosen {
+        for e in &row.evidence {
+            ws.write_row(
+                target,
+                0,
+                [
+                    row.vendor.account.name(),
+                    &row.vendor.code,
+                    &row.vendor.name,
+                ],
+            )?;
+            if let Some(day) = e.date {
+                ws.write_string(target, 3, day.to_string())?;
+            }
+            ws.write_string(target, 4, &e.memo)?;
+            ws.write_number_with_format(target, 5, e.amount as f64, &won)?;
+            if e.remaining != 0 {
+                ws.write_number_with_format(target, 6, e.remaining as f64, &won)?;
+            }
+            ws.write_string(target, 7, &e.note)?;
+            let names = if e.opening { raw_openings } else { raw_ledger };
+            ws.write_url(
+                target,
+                8,
+                local_url(
+                    &names[e.source.sheet],
+                    &format!("A{}", e.source.row),
+                    &format!("{}행", e.source.row),
+                ),
+            )?;
+            target += 1;
+        }
+    }
+    if target > 1 {
+        ws.autofilter(0, 0, target - 1, 8)?;
+    }
+    Ok(())
+}
+
+pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Result<Vec<u8>> {
+    let mut workbook = Workbook::new();
+    let mut used: BTreeSet<String> = ["요약".into(), "잔액_확인근거".into()]
+        .into_iter()
+        .collect();
+    let raw_ledger: Vec<_> = report
+        .ledger
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            sheet_name(
+                &if i == 0 {
+                    "원본원장".into()
+                } else {
+                    format!("원본원장_{}", i + 1)
+                },
+                &mut used,
+            )
+        })
+        .collect();
+    let raw_openings: Vec<_> = report
+        .openings
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            sheet_name(
+                &if i == 0 {
+                    "원본_초기이월".into()
+                } else {
+                    format!("원본_초기이월_{}", i + 1)
+                },
+                &mut used,
+            )
+        })
+        .collect();
+    let names: Vec<_> = chosen
+        .iter()
+        .map(|row| {
+            sheet_name(
+                &format!(
+                    "{} {} {}",
+                    row.vendor.code,
+                    row.vendor.account.code(),
+                    row.vendor.name
+                ),
+                &mut used,
+            )
+        })
+        .collect();
+
+    if let Some(scope) = audit {
+        workbook_summary(
+            workbook.add_worksheet().set_name("요약")?,
+            report,
+            scope,
+            chosen,
+            &names,
+            &raw_ledger,
+            &raw_openings,
+        )?;
+    }
+    for (row, name) in chosen.iter().zip(names) {
+        let ws = workbook.add_worksheet();
+        ws.set_name(&name)?;
+        ledger_sheet(
+            ws,
+            report,
+            row,
+            audit.map(|_| (raw_ledger.as_slice(), raw_openings.as_slice())),
+        )?;
+    }
+    if audit.is_some() {
+        evidence_sheet(&mut workbook, chosen, &raw_ledger, &raw_openings)?;
+        for (sheet, name) in report
+            .ledger
+            .iter()
+            .zip(&raw_ledger)
+            .chain(report.openings.iter().zip(&raw_openings))
+        {
+            workbook_sheet(&mut workbook, name, sheet)?;
+        }
+    }
+    Ok(workbook.save_to_buffer()?)
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn comma(won: i64) -> String {
+    let digits = won.unsigned_abs().to_string();
+    let mut text = String::new();
+    if won < 0 {
+        text.push('-');
+    }
+    for (i, digit) in digits.bytes().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit as char);
+    }
+    text
+}
+
+pub fn print_html(report: &Report, chosen: &[&ResultRow]) -> String {
+    let mut html = format!(
+        r#"<!doctype html><html lang="ko"><meta charset="utf-8"><title>거래처 원장 인쇄</title>
+<style>{}</style><body><aside><button id="print-button" type="button">인쇄</button>
+<span>원장 {}건 · A4 세로</span></aside><main>"#,
+        include_str!("../web/print.css"),
+        chosen.len()
+    );
+    for row in chosen {
+        let vendor = &row.vendor;
+        let _ = write!(html, "<section><table><colgroup><col class=\"date\"><col class=\"memo\"><col><col><col></colgroup>
+<thead><tr><td class=\"title\" colspan=\"5\">거래처 원장(내용)</td></tr>
+<tr><td class=\"period\" colspan=\"5\">{}</td></tr><tr><td colspan=\"5\" class=\"company\">회사명 : {}</td></tr>
+<tr><td class=\"account\" colspan=\"2\">계정과목 : [{}]{}</td><td class=\"vendor\" colspan=\"3\">거래처 : [{}] {}</td></tr><tr>",
+            report.period.label(), escape(&report.company), vendor.account.code(), vendor.account.name(),
+            escape(&vendor.code), escape(&vendor.name));
+        for header in HEADERS {
+            let _ = write!(html, "<th scope=\"col\">{header}</th>");
+        }
+        html.push_str("</tr></thead><tbody>");
+        for line in ledger_lines(vendor) {
+            let style = match line.kind {
+                LineKind::Month => "month",
+                LineKind::Cumulative => "cumulative",
+                _ => "",
+            };
+            let day = line
+                .date
+                .map_or_else(String::new, |d| d.format("%m-%d").to_string());
+            let debit = if line.debit == 0 {
+                String::new()
+            } else {
+                comma(line.debit)
+            };
+            let credit = if line.credit == 0 {
+                String::new()
+            } else {
+                comma(line.credit)
+            };
+            let balance = line.balance.map_or_else(String::new, comma);
+            let _ = write!(
+                html,
+                "<tr class=\"{style}\"><td>{day}</td><td>{}</td><td>{debit}</td><td>{credit}</td><td>{balance}</td></tr>",
+                escape(line.memo)
+            );
+        }
+        html.push_str("</tbody></table></section>");
+    }
+    html.push_str("</main></body></html>");
+    html
+}

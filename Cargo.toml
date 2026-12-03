@@ -1,0 +1,15 @@
+[package]
+name = "ledger-review"
+version = "0.1.0"
+edition = "2024"
+description = "거래처 잔액 대조와 원장 출력"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+calamine = { version = "0.31", features = ["dates"] }
+chrono = { version = "0.4", features = ["serde"] }
+rust_xlsxwriter = "0.92"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }

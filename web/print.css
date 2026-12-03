@@ -1,0 +1,31 @@
+:root{color:#111;background:#fff;font-family:"Batang","바탕체","Noto Serif CJK KR",serif}
+*{box-sizing:border-box}
+body{margin:0}
+aside{padding:12px 20px;display:flex;gap:12px;align-items:center;background:#ebf1ef;font:14px system-ui}
+aside button{font:inherit;padding:7px 16px;cursor:pointer}
+main{max-width:190mm;margin:0 auto}
+section{margin:12mm 0}
+table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:9pt;line-height:12pt}
+col{width:17.9%}col.date{width:7.4%}col.memo{width:33.7%}col:last-child{width:23.1%}
+thead{display:table-header-group}
+.title{text-align:center;font-family:"Malgun Gothic",sans-serif;font-size:19pt;padding:0 0 2mm}
+.period{text-align:center;padding-bottom:5mm;font-size:9pt}
+.company,.account,.vendor{font-size:9pt;padding-bottom:1mm;overflow-wrap:anywhere}
+.vendor{text-align:right}
+th{font:600 9pt "Malgun Gothic",sans-serif;text-align:center;background:#d4d4d4;border-top:1.2pt solid;border-bottom:1.2pt solid;padding:1.5mm 0}
+th+th{border-left:.5pt solid}
+tbody td{padding:.72mm 0;vertical-align:top}
+tbody td:first-child{text-align:center}
+tbody td:nth-child(2){overflow-wrap:anywhere;padding-right:1mm}
+tbody td:nth-child(n+3){text-align:right}
+.month,.cumulative{background:#d4d4d4}.month{border-top:.5pt solid}.cumulative{border-bottom:1pt solid}
+@page{size:A4 portrait;margin:12mm}
+@media print{
+  *{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  aside{display:none}
+  main{max-width:none}
+  section{margin:0;break-before:page}
+  section:first-child{break-before:auto}
+  tr{break-inside:avoid}
+  .month{break-after:avoid}
+}
