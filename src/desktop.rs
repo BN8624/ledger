@@ -2,8 +2,9 @@ use super::{ApiError, App, Selection, audit_xlsx, find_report, ledger_xlsx, prin
 use anyhow::{Context, Result};
 use axum::{
     Router,
+    body::{Body, to_bytes},
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::{self, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
@@ -21,6 +22,7 @@ use tao::{
     platform::windows::{MonitorHandleExtWindows, WindowBuilderExtWindows, WindowExtWindows},
     window::{Window, WindowBuilder},
 };
+use tower::ServiceExt;
 use uuid::Uuid;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER, ICoreWebView2_16,
@@ -36,11 +38,12 @@ use windows::{
     core::Interface,
 };
 use wry::{
-    NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
+    NewWindowResponse, PageLoadEvent, RequestAsyncResponder, WebContext, WebView, WebViewBuilder,
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 const APP_TITLE: &str = "거래처 원장 대조";
+const SCHEME: &str = "ledger";
 const INTAKE_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 406.0);
 
 #[derive(Deserialize)]
@@ -148,6 +151,49 @@ fn resize_for_screen(window: &Window, screen: Screen) {
     };
 }
 
+/// The app window loads `ledger://localhost/…`. WebView2 shows it as
+/// `http://ledger.localhost/…`, but wry intercepts those requests inside the window
+/// and hands them to [`Protocol`], so no network port is ever opened.
+fn load_url(path: &str) -> String {
+    format!("{SCHEME}://localhost{path}")
+}
+
+fn page_url(path: &str) -> String {
+    format!("http://{SCHEME}.localhost{path}")
+}
+
+/// Answers the window's requests with the app's router on the background runtime.
+#[derive(Clone)]
+struct Protocol {
+    router: Router,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Protocol {
+    fn answer(&self, request: http::Request<Vec<u8>>, responder: RequestAsyncResponder) {
+        let router = self.router.clone();
+        self.runtime.spawn(async move {
+            let line = format!("{} {}", request.method(), request.uri().path());
+            let response = match router.oneshot(request.map(Body::from)).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            };
+            let (parts, body) = response.into_parts();
+            let response = match to_bytes(body, usize::MAX).await {
+                Ok(bytes) => http::Response::from_parts(parts, bytes.to_vec()),
+                Err(error) => {
+                    status(&format!("{line} failed: {error}"));
+                    let mut failed = http::Response::new(Vec::new());
+                    *failed.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                    failed
+                }
+            };
+            status(&format!("{line} {}", response.status().as_u16()));
+            responder.respond(response);
+        });
+    }
+}
+
 struct PrintWindow {
     webview: WebView,
     window: Window,
@@ -236,9 +282,11 @@ fn print_window(
     parent: &Window,
     context: &mut WebContext,
     bridge: &EventLoopProxy<DesktopEvent>,
-    url: String,
+    protocol: &Protocol,
     token: String,
 ) -> Result<PrintWindow> {
+    let path = format!("/desktop/print/{token}");
+    let url = page_url(&path);
     let window = WindowBuilder::new()
         .with_title("거래처 원장 인쇄")
         .with_inner_size(LogicalSize::new(880.0, 790.0))
@@ -253,8 +301,12 @@ fn print_window(
     let ipc = bridge.clone();
     let load_token = token.clone();
     let ipc_token = token.clone();
+    let protocol = protocol.clone();
     let webview = WebViewBuilder::new_with_web_context(context)
-        .with_url(url)
+        .with_asynchronous_custom_protocol(SCHEME.into(), move |_, request, responder| {
+            protocol.answer(request, responder)
+        })
+        .with_url(load_url(&path))
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -309,19 +361,15 @@ pub fn run() -> Result<()> {
     let app = App::default();
     let preview = Preview::default();
     let runtime = tokio::runtime::Runtime::new()?;
-    let listener = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
-    let address = listener.local_addr()?;
-    let root = format!("http://{address}");
-    let index = format!("{root}/");
-    status(&format!("interface address: {index}"));
-    let server = router(app.clone()).merge(
-        Router::new()
-            .route("/desktop/print/{token}", get(preview_page))
-            .with_state(preview.clone()),
-    );
-    let server_task = runtime.spawn(async move {
-        let _ = axum::serve(listener, server).await;
-    });
+    let protocol = Protocol {
+        router: router(app.clone()).merge(
+            Router::new()
+                .route("/desktop/print/{token}", get(preview_page))
+                .with_state(preview.clone()),
+        ),
+        runtime: runtime.handle().clone(),
+    };
+    let index = page_url("/");
 
     let data_dir = match std::env::var_os("LEDGER_WEBVIEW_DATA").map(PathBuf::from) {
         Some(path) => path,
@@ -350,13 +398,16 @@ pub fn run() -> Result<()> {
     let navigation_url = index.clone();
     let loaded_url = index.clone();
     let ipc = bridge.clone();
+    let main_protocol = protocol.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut context)
-        .with_url(index)
+        .with_asynchronous_custom_protocol(SCHEME.into(), move |_, request, responder| {
+            main_protocol.answer(request, responder)
+        })
+        .with_url(load_url("/"))
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_navigation_handler(move |url| url == navigation_url)
-        .with_initialization_script("window.ledgerDesktop = true;")
         .with_on_page_load_handler(move |event, url| {
             if matches!(event, PageLoadEvent::Finished) && url == loaded_url {
                 status("loaded interface");
@@ -392,7 +443,6 @@ pub fn run() -> Result<()> {
                 ..
             } => {
                 if window_id == window.id() {
-                    server_task.abort();
                     *control = ControlFlow::Exit;
                 } else if print.as_ref().is_some_and(|p| p.window.id() == window_id) {
                     print.take();
@@ -419,8 +469,7 @@ pub fn run() -> Result<()> {
                 print.take();
                 let token = Uuid::new_v4().simple().to_string();
                 preview.put(token.clone(), html);
-                let url = format!("{root}/desktop/print/{token}");
-                match print_window(target, &window, &mut context, &bridge, url, token) {
+                match print_window(target, &window, &mut context, &bridge, &protocol, token) {
                     Ok(window) => {
                         print = Some(window);
                         reply(&webview, id, None, false);
