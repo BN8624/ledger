@@ -255,6 +255,7 @@ pub fn run() -> Result<()> {
 
     let ipc_url = index.clone();
     let navigation_url = index.clone();
+    let loaded_url = index.clone();
     let ipc = bridge.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(index)
@@ -263,8 +264,8 @@ pub fn run() -> Result<()> {
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_navigation_handler(move |url| url == navigation_url)
         .with_initialization_script("window.ledgerDesktop = true;")
-        .with_on_page_load_handler(|event, _| {
-            if matches!(event, PageLoadEvent::Finished) {
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished) && url == loaded_url {
                 status("loaded interface");
             }
         })

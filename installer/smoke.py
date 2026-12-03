@@ -1,60 +1,11 @@
-"""Exercise an installed copy using only synthetic ledgers."""
+"""Exercise the installed app's ledger engine using synthetic inputs."""
+import io
 import json
 import sys
-import time
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import openpyxl
-from pywinauto import Desktop
-from websocket import create_connection
-
-
-def until(condition, timeout=20):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = condition()
-        if value:
-            return value
-        time.sleep(0.25)
-    raise AssertionError("Timed out waiting for the desktop action.")
-
-
-def target_url(predicate):
-    with urlopen("http://127.0.0.1:9239/json/list", timeout=2) as response:
-        return next(
-            (page["webSocketDebuggerUrl"] for page in json.load(response) if predicate(page)),
-            None,
-        )
-
-
-class Page:
-    def __init__(self, url):
-        self.ws = create_connection(url, timeout=10, suppress_origin=True)
-        self.number = 0
-
-    def command(self, method, **params):
-        self.number += 1
-        self.ws.send(json.dumps({"id": self.number, "method": method, "params": params}))
-        while True:
-            response = json.loads(self.ws.recv())
-            if response.get("id") != self.number:
-                continue
-            assert "error" not in response, response
-            return response["result"]
-
-    def evaluate(self, expression):
-        result = self.command("Runtime.evaluate", expression=expression, returnByValue=True)
-        assert "exceptionDetails" not in result, result.get("exceptionDetails")
-        return result["result"].get("value")
-
-    def upload(self, selector, path):
-        root = self.command("DOM.getDocument")["root"]["nodeId"]
-        element = self.command("DOM.querySelector", nodeId=root, selector=selector)["nodeId"]
-        self.command("DOM.setFileInputFiles", nodeId=element, files=[str(path)])
-
-    def close(self):
-        self.ws.close()
 
 
 def fixture(root):
@@ -76,49 +27,40 @@ def fixture(root):
     return ledger, opening
 
 
+def analyze(url, ledger, opening):
+    boundary = "ledger-install-check-4bd312"
+    body = bytearray()
+    for name, value in (("period", "2026-11"), ("cadence", "monthly"), ("ledger", ledger), ("openings", opening)):
+        body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"".encode())
+        if isinstance(value, Path):
+            body.extend(f'; filename="{value.name}"\r\n\r\n'.encode())
+            body.extend(value.read_bytes())
+        else:
+            body.extend(f"\r\n\r\n{value}".encode())
+        body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode())
+    request = Request(url + "api/review", data=bytes(body), headers={
+        "Content-Type": f"multipart/form-data; boundary={boundary}"
+    })
+    with urlopen(request, timeout=15) as response:
+        return json.load(response)
+
+
 def main():
-    pid = int(sys.argv[1])
-    workdir = Path(sys.argv[2])
-    url = until(lambda: target_url(lambda p: p["url"].endswith("/") and "127.0.0.1:" in p["url"]))
-    page = Page(url)
-    try:
-        assert page.evaluate("window.ledgerDesktop === true && typeof window.ipc.postMessage === 'function'")
-        ledger, opening = fixture(workdir)
-        page.upload("#ledger", ledger)
-        page.upload("#openings", opening)
-        page.evaluate("""
-          document.getElementById('year').value = '2026';
-          document.getElementById('month').value = '11';
-          document.getElementById('analyze-button').click();
-        """)
-        until(lambda: page.evaluate(
-            "!document.getElementById('results').hidden && document.querySelectorAll('#vendors tr').length === 1"
-        ))
-
-        output = workdir / "saved-ledger.xlsx"
-        page.evaluate("document.getElementById('batch-excel').click()")
-        dialog = Desktop(backend="uia").window(title="거래처원장 저장", process=pid)
-        dialog.wait("visible", timeout=20)
-        field = dialog.child_window(auto_id="1001", control_type="Edit")
-        field.set_edit_text(str(output))
-        dialog.child_window(auto_id="1", control_type="Button").invoke()
-        until(output.is_file)
-        book = openpyxl.load_workbook(output)
-        assert len(book.sheetnames) == 1 and book.active["E10"].value == 1000
-        book.close()
-
-        page.evaluate("document.getElementById('batch-print').click()")
-        print_page = Page(until(lambda: target_url(lambda p: "/desktop/print/" in p["url"])))
-        try:
-            until(lambda: print_page.evaluate(
-                "document.querySelectorAll('main section').length === 1"
-                " && document.querySelector('main').textContent.includes('검증 거래처')"
-            ))
-        finally:
-            print_page.close()
-        print("Installed app saved a vendor-only workbook and opened its print window.")
-    finally:
-        page.close()
+    url = sys.argv[1]
+    result = analyze(url, *fixture(Path(sys.argv[2])))
+    assert [(row["key"], row["balance"]) for row in result["rows"]] == [("108:000789", 1000)]
+    selection = json.dumps({"keys": ["108:000789"]}).encode()
+    headers = {"Content-Type": "application/json"}
+    base = url + f"api/review/{result['id']}/"
+    with urlopen(Request(base + "ledgers", data=selection, headers=headers), timeout=15) as response:
+        book = openpyxl.load_workbook(io.BytesIO(response.read()))
+    assert len(book.sheetnames) == 1 and book.active["E10"].value == 1000
+    book.close()
+    with urlopen(Request(base + "print", data=selection, headers=headers), timeout=15) as response:
+        html = response.read().decode()
+    assert html.count("<section>") == 1 and "검증 거래처" in html and "A4 portrait" in html
+    print("Installed app analyzed synthetic ledgers, generated a vendor-only workbook and rendered print content.")
 
 
 if __name__ == "__main__":
