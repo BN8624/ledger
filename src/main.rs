@@ -1,3 +1,10 @@
+#![cfg_attr(
+    all(windows, feature = "windows-desktop", not(test)),
+    windows_subsystem = "windows"
+)]
+
+#[cfg(all(windows, feature = "windows-desktop"))]
+mod desktop;
 mod import;
 mod model;
 mod output;
@@ -17,7 +24,6 @@ use output::Report;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
-    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -289,28 +295,64 @@ fn download(bytes: Vec<u8>, name: &str) -> Api<Response> {
         .map_err(ApiError::internal)
 }
 
+fn audit_xlsx(report: &Report, group: &str) -> Api<(Vec<u8>, String)> {
+    let (anomaly, label) = match group {
+        "typed" => (false, "유형별 거래처원장"),
+        "anomaly" => (true, "이상거래 거래처원장"),
+        _ => return Err(ApiError::bad("결과 엑셀 유형을 확인하세요.")),
+    };
+    let rows: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|r| (r.category == Category::Review) == anomaly)
+        .collect();
+    let bytes = output::excel(report, &rows, Some(label)).map_err(ApiError::internal)?;
+    Ok((
+        bytes,
+        format!("{label}_{}.xlsx", report.period.end.format("%Y-%m")),
+    ))
+}
+
+fn ledger_xlsx(report: &Report, selection: &Selection) -> Api<(Vec<u8>, String)> {
+    let chosen = selected(report, selection)?;
+    let first = &chosen[0].vendor;
+    let stem = if chosen.iter().all(|r| r.vendor.code == first.code) {
+        let vendor: String = first
+            .name
+            .chars()
+            .take(42)
+            .map(|ch| {
+                if ch.is_control()
+                    || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+                {
+                    '_'
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        format!("{}_{}_거래처원장", first.code, vendor)
+    } else {
+        "선택_거래처원장".into()
+    };
+    let name = format!("{stem}_{}.xlsx", report.period.end.format("%Y-%m"));
+    let bytes = output::excel(report, &chosen, None).map_err(ApiError::internal)?;
+    Ok((bytes, name))
+}
+
+fn print_page(report: &Report, selection: &Selection) -> Api<String> {
+    let chosen = selected(report, selection)?;
+    Ok(output::print_html(report, &chosen))
+}
+
 async fn audit_workbook(
     State(app): State<App>,
     Path((id, group)): Path<(String, String)>,
 ) -> Api<Response> {
     let report = find_report(&app, &id)?;
-    let (anomaly, label) = match group.as_str() {
-        "typed" => (false, "유형별 거래처원장"),
-        "anomaly" => (true, "이상거래 거래처원장"),
-        _ => return Err(ApiError::bad("결과 엑셀 유형을 확인하세요.")),
-    };
-    let name = format!("{label}_{}.xlsx", report.period.end.format("%Y-%m"));
-    let bytes = tokio::task::spawn_blocking(move || {
-        let rows: Vec<_> = report
-            .rows
-            .iter()
-            .filter(|r| (r.category == Category::Review) == anomaly)
-            .collect();
-        output::excel(&report, &rows, Some(label))
-    })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::internal)?;
+    let (bytes, name) = tokio::task::spawn_blocking(move || audit_xlsx(&report, &group))
+        .await
+        .map_err(ApiError::internal)??;
     download(bytes, &name)
 }
 
@@ -320,36 +362,9 @@ async fn ledger_workbook(
     Json(selection): Json<Selection>,
 ) -> Api<Response> {
     let report = find_report(&app, &id)?;
-    let (bytes, name) = tokio::task::spawn_blocking(move || {
-        let chosen = selected(&report, &selection)?;
-        let first = &chosen[0].vendor;
-        let stem = if chosen.iter().all(|r| r.vendor.code == first.code) {
-            let vendor: String = first
-                .name
-                .chars()
-                .take(42)
-                .map(|ch| {
-                    if ch.is_control()
-                        || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
-                    {
-                        '_'
-                    } else {
-                        ch
-                    }
-                })
-                .collect();
-            format!("{}_{}_거래처원장", first.code, vendor)
-        } else {
-            "선택_거래처원장".into()
-        };
-        let name = format!("{stem}_{}.xlsx", report.period.end.format("%Y-%m"));
-        Ok::<_, ApiError>((
-            output::excel(&report, &chosen, None).map_err(ApiError::internal)?,
-            name,
-        ))
-    })
-    .await
-    .map_err(ApiError::internal)??;
+    let (bytes, name) = tokio::task::spawn_blocking(move || ledger_xlsx(&report, &selection))
+        .await
+        .map_err(ApiError::internal)??;
     download(bytes, &name)
 }
 
@@ -359,10 +374,9 @@ async fn print_ledgers(
     Json(selection): Json<Selection>,
 ) -> Api<Response> {
     let report = find_report(&app, &id)?;
-    let chosen = selected(&report, &selection)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Html(output::print_html(&report, &chosen)),
+        Html(print_page(&report, &selection)?),
     )
         .into_response())
 }
@@ -385,6 +399,7 @@ async fn script() -> impl IntoResponse {
     )
 }
 
+#[cfg(not(all(windows, feature = "windows-desktop")))]
 fn open_browser(url: &str) -> std::io::Result<()> {
     use std::process::Command;
 
@@ -406,8 +421,25 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn router(app: App) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/app.css", get(styles))
+        .route("/app.js", get(script))
+        .route(
+            "/api/review",
+            post(analyze).layer(DefaultBodyLimit::max(2 * MAX_FILE + 64 * 1024)),
+        )
+        .route("/api/review/{id}/workbook/{group}", get(audit_workbook))
+        .route("/api/review/{id}/ledgers", post(ledger_workbook))
+        .route("/api/review/{id}/print", post(print_ledgers))
+        .with_state(app)
+}
+
+#[cfg(not(all(windows, feature = "windows-desktop")))]
 #[tokio::main]
 async fn main() -> Result<()> {
+    use std::net::SocketAddr;
     let launch = std::env::args_os().skip(1).any(|arg| arg == "--open");
     let default_addr = if launch {
         "127.0.0.1:0"
@@ -421,18 +453,6 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("{addr} 주소에서 앱을 시작할 수 없습니다."))?;
-    let router = Router::new()
-        .route("/", get(index))
-        .route("/app.css", get(styles))
-        .route("/app.js", get(script))
-        .route(
-            "/api/review",
-            post(analyze).layer(DefaultBodyLimit::max(2 * MAX_FILE + 64 * 1024)),
-        )
-        .route("/api/review/{id}/workbook/{group}", get(audit_workbook))
-        .route("/api/review/{id}/ledgers", post(ledger_workbook))
-        .route("/api/review/{id}/print", post(print_ledgers))
-        .with_state(App::default());
     let mut browser_addr = listener.local_addr()?;
     if browser_addr.ip().is_unspecified() {
         browser_addr.set_ip(if browser_addr.is_ipv4() {
@@ -446,6 +466,13 @@ async fn main() -> Result<()> {
     if launch && let Err(err) = open_browser(&url) {
         eprintln!("브라우저를 열 수 없습니다. {url} 주소에 접속하세요. ({err})");
     }
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router(App::default())).await?;
     Ok(())
+}
+
+#[cfg(all(windows, feature = "windows-desktop"))]
+fn main() {
+    if let Err(error) = desktop::run() {
+        desktop::show_error(&format!("{error:#}"));
+    }
 }

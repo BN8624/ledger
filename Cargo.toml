@@ -1,8 +1,11 @@
 [package]
 name = "ledger-review"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "거래처 잔액 대조와 원장 출력"
+
+[features]
+windows-desktop = ["dep:rfd", "dep:serde_json", "dep:tao", "dep:tempfile", "dep:webview2-com", "dep:windows", "dep:wry"]
 
 [dependencies]
 anyhow = "1"
@@ -13,3 +16,12 @@ rust_xlsxwriter = "0.92"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+tao = { version = "0.38", default-features = false, features = ["rwh_06"], optional = true }
+tempfile = { version = "3", optional = true }
+webview2-com = { version = "0.39", optional = true }
+windows = { version = "0.62", optional = true }
+wry = { version = "0.58", default-features = false, optional = true }

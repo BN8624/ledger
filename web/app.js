@@ -225,6 +225,33 @@ function selectionOptions(keys) {
   return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys }) };
 }
 
+const desktopRequests = new Map();
+let desktopRequestId = 0;
+window.ledgerDesktopResult = ({ request_id, error, saved }) => {
+  const pending = desktopRequests.get(request_id);
+  if (!pending) return;
+  desktopRequests.delete(request_id);
+  if (error) pending.reject(new Error(error));
+  else pending.resolve(saved);
+};
+
+function desktopCommand(command, fields) {
+  const request_id = ++desktopRequestId;
+  return new Promise((resolve, reject) => {
+    desktopRequests.set(request_id, { resolve, reject });
+    try {
+      window.ipc.postMessage(JSON.stringify({ command, id: state.report.id, request_id, ...fields }));
+    } catch (error) {
+      desktopRequests.delete(request_id);
+      reject(error);
+    }
+  });
+}
+
+async function saveInDesktop(command, fields) {
+  if (await desktopCommand(command, fields)) notice('엑셀 파일을 저장했습니다.');
+}
+
 async function saveWorkbook(url, options) {
   const response = await checkedFetch(url, options);
   const header = response.headers.get('Content-Disposition') || '';
@@ -241,6 +268,10 @@ async function saveWorkbook(url, options) {
 
 async function printLedgers(keys) {
   if (!keys.length) return;
+  if (window.ledgerDesktop) {
+    await desktopCommand('print', { keys });
+    return;
+  }
   const popup = window.open('', '_blank');
   if (!popup) throw new Error('인쇄 창을 열 수 없습니다. 브라우저에서 팝업을 허용하세요.');
   popup.document.title = '거래처원장 인쇄';
@@ -265,8 +296,12 @@ async function printLedgers(keys) {
 }
 
 for (const button of document.querySelectorAll('[data-audit]')) {
-  button.addEventListener('click', withBusy(button, () =>
-    saveWorkbook(`/api/review/${state.report.id}/workbook/${button.dataset.audit}`)));
+  button.addEventListener('click', withBusy(button, () => {
+    const group = button.dataset.audit;
+    return window.ledgerDesktop
+      ? saveInDesktop('save_audit', { group })
+      : saveWorkbook(`/api/review/${state.report.id}/workbook/${group}`);
+  }));
 }
 
 function act(buttonId, action) {
@@ -277,7 +312,9 @@ function act(buttonId, action) {
     finally { delete button.dataset.busy; }
   }));
 }
-const saveChosen = (keys) => saveWorkbook(`/api/review/${state.report.id}/ledgers`, selectionOptions(keys));
+const saveChosen = (keys) => window.ledgerDesktop
+  ? saveInDesktop('save_ledgers', { keys })
+  : saveWorkbook(`/api/review/${state.report.id}/ledgers`, selectionOptions(keys));
 act('batch-print', () => printLedgers(chosenKeys()));
 act('batch-excel', () => saveChosen(chosenKeys()));
 act('vendor-print', () => printLedgers(state.vendorRows.map((row) => row.key)));
