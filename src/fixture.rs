@@ -10,6 +10,34 @@ use rust_xlsxwriter::{Workbook, XlsxError};
 pub const RECENT: &str = "112:000789";
 pub const TRUNCATED: &str = "112:000456";
 pub const OPENING: &str = "108:000123";
+pub const LARGE_NAME: &str = "마감월 검증 거래처";
+pub const LARGE_BALANCE: i64 = 125_000;
+
+pub fn large_books() -> anyhow::Result<[Vec<u8>; 2]> {
+    let folder = std::path::PathBuf::from(
+        std::env::var_os("LEDGER_LARGE_FIXTURE")
+            .expect("set LEDGER_LARGE_FIXTURE to the fixture directory"),
+    );
+    let ledger = std::fs::read(folder.join("ledger.xlsx"))?;
+    let opening = std::fs::read(folder.join("opening.xlsx"))?;
+    anyhow::ensure!((60 * 1024 * 1024..=crate::MAX_FILE).contains(&ledger.len()));
+    Ok([ledger, opening])
+}
+
+pub fn check_large_export(bytes: Vec<u8>) -> anyhow::Result<()> {
+    use calamine::{Reader, open_workbook_auto_from_rs};
+
+    let mut workbook = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
+    let names = workbook.sheet_names();
+    assert!(names.iter().any(|name| name == "원본원장"));
+    let vendor = format!("001001 108 {LARGE_NAME}");
+    let sheet = workbook.worksheet_range(&vendor)?;
+    assert_eq!(
+        sheet.get_value((9, 4)),
+        Some(&calamine::Data::Float(LARGE_BALANCE as f64))
+    );
+    Ok(())
+}
 
 pub fn books(recent_name: &str) -> Result<[Vec<u8>; 2], XlsxError> {
     let header = ["날짜", "적요", "코드", "거래처", "차변", "대변", "잔액"];

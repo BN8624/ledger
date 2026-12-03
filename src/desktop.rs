@@ -73,6 +73,10 @@ enum DesktopEvent {
     Saved(u32, std::io::Result<()>),
     Print(String),
     Screen(Screen),
+    #[cfg(test)]
+    WindowLoaded,
+    #[cfg(test)]
+    PrintRendered(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -354,6 +358,51 @@ fn status(message: &str) {
     }
 }
 
+fn main_webview(
+    window: &Window,
+    context: &mut WebContext,
+    bridge: &EventLoopProxy<DesktopEvent>,
+    protocol: &Protocol,
+    on_loaded: impl Fn() + 'static,
+) -> Result<WebView> {
+    let index = page_url("/");
+    let ipc_url = index.clone();
+    let navigation_url = index.clone();
+    let loaded_url = index.clone();
+    let ipc = bridge.clone();
+    let main_protocol = protocol.clone();
+    WebViewBuilder::new_with_web_context(context)
+        .with_asynchronous_custom_protocol(SCHEME.into(), move |_, request, responder| {
+            main_protocol.answer(request, responder)
+        })
+        .with_url(load_url("/"))
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_navigation_handler(move |url| url == navigation_url)
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished) && url == loaded_url {
+                on_loaded();
+            }
+        })
+        .with_ipc_handler(move |event| {
+            if event.uri().to_string() == ipc_url {
+                let message = match event.body().as_str() {
+                    "intake" => Some(DesktopEvent::Screen(Screen::Intake)),
+                    "results" => Some(DesktopEvent::Screen(Screen::Results)),
+                    message => serde_json::from_str(message)
+                        .ok()
+                        .map(DesktopEvent::Request),
+                };
+                if let Some(message) = message {
+                    let _ = ipc.send_event(message);
+                }
+            }
+        })
+        .build(window)
+        .context("앱 창을 열 수 없습니다. Microsoft Edge WebView2 Runtime을 확인하세요.")
+}
+
 pub fn run() -> Result<()> {
     status("starting desktop application");
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
@@ -369,7 +418,6 @@ pub fn run() -> Result<()> {
         ),
         runtime: runtime.handle().clone(),
     };
-    let index = page_url("/");
 
     let data_dir = match std::env::var_os("LEDGER_WEBVIEW_DATA").map(PathBuf::from) {
         Some(path) => path,
@@ -394,41 +442,9 @@ pub fn run() -> Result<()> {
     resize_for_screen(&window, Screen::Intake);
     status("created native window");
 
-    let ipc_url = index.clone();
-    let navigation_url = index.clone();
-    let loaded_url = index.clone();
-    let ipc = bridge.clone();
-    let main_protocol = protocol.clone();
-    let webview = WebViewBuilder::new_with_web_context(&mut context)
-        .with_asynchronous_custom_protocol(SCHEME.into(), move |_, request, responder| {
-            main_protocol.answer(request, responder)
-        })
-        .with_url(load_url("/"))
-        .with_default_context_menus(false)
-        .with_browser_accelerator_keys(false)
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_navigation_handler(move |url| url == navigation_url)
-        .with_on_page_load_handler(move |event, url| {
-            if matches!(event, PageLoadEvent::Finished) && url == loaded_url {
-                status("loaded interface");
-            }
-        })
-        .with_ipc_handler(move |event| {
-            if event.uri().to_string() == ipc_url {
-                let message = match event.body().as_str() {
-                    "intake" => Some(DesktopEvent::Screen(Screen::Intake)),
-                    "results" => Some(DesktopEvent::Screen(Screen::Results)),
-                    message => serde_json::from_str(message)
-                        .ok()
-                        .map(DesktopEvent::Request),
-                };
-                if let Some(message) = message {
-                    let _ = ipc.send_event(message);
-                }
-            }
-        })
-        .build(&window)
-        .context("앱 창을 열 수 없습니다. Microsoft Edge WebView2 Runtime을 확인하세요.")?;
+    let webview = main_webview(&window, &mut context, &bridge, &protocol, || {
+        status("loaded interface");
+    })?;
     status("created WebView2");
     window.set_visible(true);
     let mut print = None::<PrintWindow>;
@@ -521,7 +537,133 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tao::platform::windows::EventLoopBuilderExtWindows;
+    use crate::fixture::{LARGE_NAME, check_large_export, large_books};
+    use anyhow::ensure;
+    use axum::body::Bytes;
+    use std::time::{Duration, Instant};
+    use tao::platform::{run_return::EventLoopExtRunReturn, windows::EventLoopBuilderExtWindows};
+
+    #[test]
+    #[ignore = "requires WebView2 and scripts/large-fixture.py output"]
+    fn large_ledger_through_webview() -> Result<()> {
+        let app = App::default();
+        let runtime = tokio::runtime::Runtime::new()?;
+        let preview = Preview::default();
+        let mut routes = router(app.clone()).merge(
+            Router::new()
+                .route("/desktop/print/{token}", get(preview_page))
+                .with_state(preview.clone()),
+        );
+        for (path, bytes) in ["/fixture/ledger.xlsx", "/fixture/opening.xlsx"]
+            .into_iter()
+            .zip(large_books()?)
+        {
+            let bytes = Bytes::from(bytes);
+            routes = routes.route(
+                path,
+                get(move || async move { Response::new(Body::from(bytes)) }),
+            );
+        }
+        let protocol = Protocol {
+            router: routes,
+            runtime: runtime.handle().clone(),
+        };
+        let folder = tempfile::tempdir()?;
+        let exported = folder.path().join("result.xlsx");
+        let mut context = WebContext::new(Some(folder.path().join("webview")));
+        let mut event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event()
+            .with_any_thread(true)
+            .build();
+        let bridge = event_loop.create_proxy();
+        let loaded = bridge.clone();
+        let window = WindowBuilder::new()
+            .with_inner_size(INTAKE_SIZE)
+            .build(&event_loop)?;
+        let webview = main_webview(&window, &mut context, &bridge, &protocol, move || {
+            let _ = loaded.send_event(DesktopEvent::WindowLoaded);
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut stage = "load the app UI";
+        let mut result = None;
+        let mut print = None::<PrintWindow>;
+        event_loop.run_return(|event, target, control| {
+            *control = ControlFlow::WaitUntil(deadline);
+            let next = (|| -> Result<bool> {
+                ensure!(Instant::now() < deadline, "timed out waiting to {stage}");
+                match event {
+                    Event::UserEvent(DesktopEvent::WindowLoaded) => {
+                        stage = "review 526,001 postings in WebView2";
+                        webview.evaluate_script(r#"
+                            (async () => {
+                                const transfer = new DataTransfer();
+                                for (const name of ['ledger.xlsx', 'opening.xlsx']) {
+                                    const bytes = await (await fetch('/fixture/' + name)).blob();
+                                    transfer.items.add(new File([bytes], name));
+                                }
+                                window.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, cancelable: true }));
+                                document.getElementById('analyze-button').click();
+                            })();
+                        "#)?;
+                    }
+                    Event::UserEvent(DesktopEvent::Screen(Screen::Results)) => {
+                        stage = "export the review workbook";
+                        resize_for_screen(&window, Screen::Results);
+                        webview.evaluate_script(r#"document.querySelector('[data-audit="typed"]').click();"#)?;
+                    }
+                    Event::UserEvent(DesktopEvent::Request(request)) => {
+                        let worker = bridge.clone();
+                        let app = app.clone();
+                        std::thread::spawn(move || {
+                            let id = request.request_id;
+                            let _ = worker.send_event(DesktopEvent::Prepared(id, prepare(&app, request)));
+                        });
+                    }
+                    Event::UserEvent(DesktopEvent::Prepared(id, Ok(Prepared::Save(bytes, name)))) => {
+                        assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
+                        write_xlsx(exported.clone(), &bytes)?;
+                        reply(&webview, id, None, true);
+                        stage = "open the print preview";
+                        webview.evaluate_script("document.getElementById('batch-print').click();")?;
+                    }
+                    Event::UserEvent(DesktopEvent::Prepared(_, Err(ApiError(_, message)))) => {
+                        anyhow::bail!("{stage}: {message}");
+                    }
+                    Event::UserEvent(DesktopEvent::Prepared(id, Ok(Prepared::Print(html)))) => {
+                        assert!(html.contains(LARGE_NAME));
+                        let token = Uuid::new_v4().simple().to_string();
+                        preview.put(token.clone(), html);
+                        print = Some(print_window(target, &window, &mut context, &bridge, &protocol, token)?);
+                        reply(&webview, id, None, false);
+                    }
+                    Event::UserEvent(DesktopEvent::Print(token)) => {
+                        if let Some(print) = print.as_ref().filter(|window| window.token == token) {
+                            let bridge = bridge.clone();
+                            print.webview.evaluate_script_with_callback(
+                                "Boolean(document.querySelector('section table')) && document.body.innerText.includes('125,000')",
+                                move |value| { let _ = bridge.send_event(DesktopEvent::PrintRendered(value == "true")); },
+                            )?;
+                        }
+                    }
+                    Event::UserEvent(DesktopEvent::PrintRendered(rendered)) => {
+                        ensure!(rendered, "print preview did not show the expected ledger balance");
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+                Ok(false)
+            })();
+            if !matches!(next, Ok(false)) {
+                result = Some(next);
+                *control = ControlFlow::Exit;
+            }
+        });
+        ensure!(result.context("Windows event loop exited before the check finished")??);
+        check_large_export(std::fs::read(exported)?)?;
+        println!(
+            "WebView2 reviewed the large ledger, saved the audit workbook, and rendered the print preview."
+        );
+        Ok(())
+    }
 
     #[test]
     fn window_fits_intake_and_results() -> Result<()> {

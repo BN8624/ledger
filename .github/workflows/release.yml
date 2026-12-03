@@ -25,6 +25,16 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Run tests
         run: cargo +stable test --locked
+      - name: Review, export and preview a large ledger in WebView2
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          python -m pip install --disable-pip-version-check openpyxl==3.1.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LEDGER_LARGE_FIXTURE = Join-Path $env:RUNNER_TEMP ledger-large
+          python scripts/large-fixture.py $env:LEDGER_LARGE_FIXTURE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --release --locked desktop::tests::large_ledger_through_webview -- --ignored --nocapture
       - name: Package
         shell: pwsh
         run: |

@@ -28,7 +28,8 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_FILE: usize = 24 * 1024 * 1024;
+const MAX_FILE_MIB: usize = 64;
+const MAX_FILE: usize = MAX_FILE_MIB * 1024 * 1024;
 const MAX_SESSIONS: usize = 6;
 
 #[derive(Clone, Default)]
@@ -234,7 +235,7 @@ async fn read_upload(mut form: Multipart) -> Result<[Vec<u8>; 2]> {
             .context("엑셀 파일을 읽을 수 없습니다.")?;
         ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_FILE,
-            "엑셀 파일은 하나당 24MB 이하여야 합니다."
+            "엑셀 파일은 하나당 {MAX_FILE_MIB}MB 이하여야 합니다."
         );
         files.push(bytes.to_vec());
     }
@@ -377,8 +378,11 @@ async fn ledger_detail(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(details)).into_response())
 }
 
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../web/index.html"))
+async fn index() -> Html<String> {
+    Html(
+        include_str!("../web/index.html")
+            .replace("__LEDGER_MAX_FILE_BYTES__", &MAX_FILE.to_string()),
+    )
 }
 
 async fn styles() -> impl IntoResponse {
@@ -575,6 +579,23 @@ mod tests {
 
         let html = print_page(&report, &selection(&[RECENT])).unwrap();
         assert!(html.contains("[000789] 검증 거래처"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scripts/large-fixture.py output"]
+    async fn large_upload_and_audit_workbook() -> anyhow::Result<()> {
+        let app = App::default();
+        let [ledger, opening] = fixture::large_books()?;
+        let (status, report) = send(&app, upload(&[&ledger, &opening])).await;
+        drop(ledger);
+        drop(opening);
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["zero"], 1000);
+        assert_eq!(report["rows"][0]["balance"], fixture::LARGE_BALANCE);
+        let report = find_report(&app, report["id"].as_str().unwrap()).unwrap();
+        let (bytes, name) = audit_xlsx(&report, "typed").unwrap();
+        assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
+        fixture::check_large_export(bytes)
     }
 
     #[tokio::test]
