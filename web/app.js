@@ -49,7 +49,7 @@ function renderFiles() {
 function takeFiles(incoming) {
   if (!incoming.length || analyzing || $('vendor-dialog').open) return;
   if (incoming.some((file) => !/\.xls[xm]?$/i.test(file.name))) {
-    showError('엑셀 파일(.xls, .xlsx)을 넣으세요.');
+    showError('엑셀 파일(.xls, .xlsx, .xlsm)을 넣으세요.');
     return;
   }
   const wasShowingResults = state.report !== null;
