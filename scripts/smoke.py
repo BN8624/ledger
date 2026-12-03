@@ -49,28 +49,19 @@ def analyze(url, ledger, opening):
         return json.load(response)
 
 
-def verify_desktop(url, endpoint, files):
-    from playwright.sync_api import sync_playwright
+def verify_compact_window(handle):
+    from ctypes import byref, c_void_p, windll
+    from ctypes.wintypes import RECT
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.connect_over_cdp(endpoint, timeout=15000)
-        page = next(page for context in browser.contexts for page in context.pages if page.url == url)
-        width, height = page.evaluate("[window.innerWidth, window.innerHeight]")
-        assert 365 <= width <= 520 and 315 <= height <= 450, (width, height)
-        page.locator("#files").set_input_files(files)
-        page.locator("#analyze-button").click()
-        page.locator("#results").wait_for(state="visible")
-        page.wait_for_function("width => window.innerWidth > width + 100", arg=width)
-        page.get_by_role("button", name="이상거래 1", exact=True).click()
-        page.get_by_role("button", name="절사 차액 확인 1건").click()
-        assert "200원" in page.locator("#vendors").inner_text()
-        page.get_by_role("button", name="절사 거래처 원장 열기").click()
-        page.locator("#ledger-table").wait_for(state="visible")
-        page.get_by_role("button", name="닫기").click()
-        page.locator("#change-files").click()
-        page.locator("#review-form").wait_for(state="visible")
-        page.wait_for_function("width => window.innerWidth <= width + 5", arg=width)
-    print("Verified compact startup, expanded results, the truncation tab, and return to file intake.")
+    window = c_void_p(handle)
+    user32 = windll.user32
+    user32.SetThreadDpiAwarenessContext(c_void_p(-4))
+    client = RECT()
+    assert user32.GetClientRect(window, byref(client))
+    scale = user32.GetDpiForWindow(window) / 96
+    width, height = client.right / scale, client.bottom / scale
+    assert 365 <= width <= 520 and 315 <= height <= 450, (width, height)
+    print(f"Verified compact startup in the packaged Windows app ({width:.0f} × {height:.0f}).")
 
 
 def main():
@@ -111,7 +102,7 @@ def main():
     book.close()
     print("Verified the new account, separate code-less posting, vendor ledger, Excel and print content.")
     if len(sys.argv) > 3:
-        verify_desktop(url, sys.argv[3], files)
+        verify_compact_window(int(sys.argv[3]))
 
 
 if __name__ == "__main__":

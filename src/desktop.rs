@@ -468,3 +468,44 @@ pub fn run() -> Result<()> {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tao::platform::windows::EventLoopBuilderExtWindows;
+
+    #[test]
+    fn window_fits_intake_and_results() -> Result<()> {
+        let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event()
+            .with_any_thread(true)
+            .build();
+        let window = WindowBuilder::new()
+            .with_visible(false)
+            .with_inner_size(INTAKE_SIZE)
+            .build(&event_loop)?;
+        let monitor = window.current_monitor().context("missing monitor")?;
+        let area = work_area(&monitor).context("missing monitor work area")?;
+
+        resize_for_screen(&window, Screen::Intake);
+        let start = window.inner_size();
+        let position = window.outer_position()?;
+        let margin = (14.0 * window.scale_factor()).round() as i32;
+        assert_eq!(position.y, area.top + margin);
+        assert_eq!(
+            position.x + window.outer_size().width as i32,
+            area.right - margin
+        );
+
+        resize_for_screen(&window, Screen::Results);
+        let results = window.inner_size();
+        let position = window.outer_position()?;
+        assert!(results.width > start.width && results.height > start.height);
+        assert!(position.x >= area.left && position.y >= area.top);
+        assert!(position.x + window.outer_size().width as i32 <= area.right);
+        assert!(position.y + window.outer_size().height as i32 <= area.bottom);
+
+        resize_for_screen(&window, Screen::Intake);
+        assert_eq!(window.inner_size(), start);
+        Ok(())
+    }
+}
