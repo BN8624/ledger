@@ -385,10 +385,37 @@ async fn script() -> impl IntoResponse {
     )
 }
 
+fn open_browser(url: &str) -> std::io::Result<()> {
+    use std::process::Command;
+
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+
+    let mut child = command.arg(url).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let launch = std::env::args_os().skip(1).any(|arg| arg == "--open");
+    let default_addr = if launch {
+        "127.0.0.1:0"
+    } else {
+        "127.0.0.1:3000"
+    };
     let addr: SocketAddr = std::env::var("LEDGER_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:3000".into())
+        .unwrap_or_else(|_| default_addr.into())
         .parse()
         .context("LEDGER_BIND 주소 형식이 올바르지 않습니다.")?;
     let listener = tokio::net::TcpListener::bind(addr)
@@ -406,7 +433,19 @@ async fn main() -> Result<()> {
         .route("/api/review/{id}/ledgers", post(ledger_workbook))
         .route("/api/review/{id}/print", post(print_ledgers))
         .with_state(App::default());
-    println!("거래처 원장 대조 앱 · http://{addr}");
+    let mut browser_addr = listener.local_addr()?;
+    if browser_addr.ip().is_unspecified() {
+        browser_addr.set_ip(if browser_addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let url = format!("http://{browser_addr}");
+    println!("거래처 원장 대조 앱 · {url}");
+    if launch && let Err(err) = open_browser(&url) {
+        eprintln!("브라우저를 열 수 없습니다. {url} 주소에 접속하세요. ({err})");
+    }
     axum::serve(listener, router).await?;
     Ok(())
 }

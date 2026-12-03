@@ -2,7 +2,21 @@
 
 부가세 신고 전 거래처별 잔액을 점검하고, 거래처에 전달할 원장을 인쇄하거나 엑셀로 저장하는 로컬 Rust 앱입니다.
 
-## 실행
+## 설치 없이 실행
+
+[GitHub Releases](https://github.com/BN8624/ledger/releases/latest)에서 운영체제에 해당하는 압축 파일을 내려받아 풉니다.
+
+| 운영체제 | 실행 방법 |
+| --- | --- |
+| Windows x64 | `start-ledger.cmd`를 실행합니다. |
+| macOS Apple Silicon·Intel | `start-ledger.command`를 실행합니다. |
+| Linux x64 | 압축을 푼 폴더에서 `./ledger-review --open`을 실행합니다. |
+
+기본 브라우저에서 앱이 열립니다. 실행 창을 닫으면 앱과 현재 검토 세션이 종료됩니다. 회계 파일은 앱을 실행한 PC에서 처리합니다.
+
+GitHub Actions에서 `v1.2.3` 같은 버전 태그가 올라오면 세 운영체제에서 테스트하고 실행 파일을 GitHub Releases에 게시합니다.
+
+## 소스에서 실행
 
 Rust를 설치한 PC에서 저장소를 내려받고 실행합니다.
 

@@ -1,0 +1,113 @@
+name: Build and publish desktop release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+          - platform: macos-universal
+            runner: macos-latest
+          - platform: linux-x64
+            runner: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Run tests
+        run: cargo +stable test --locked
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo +stable build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path package, dist
+          Copy-Item target/release/ledger-review.exe, README.md package/
+          @'
+          @echo off
+          "%~dp0ledger-review.exe" --open
+          if errorlevel 1 pause
+          '@ | Set-Content -Path package/start-ledger.cmd -Encoding ascii
+          Compress-Archive -Path package/* -DestinationPath dist/ledger-review-windows-x64.zip
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+          cargo +stable build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir -p package dist
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/ledger-review -output package/ledger-review
+          cp README.md package/
+          cat > package/start-ledger.command <<'EOF'
+          #!/bin/sh
+          exec "$(dirname "$0")/ledger-review" --open
+          EOF
+          chmod +x package/ledger-review package/start-ledger.command
+          tar -czf dist/ledger-review-macos-universal.tar.gz -C package .
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo +stable build --release --locked
+          mkdir -p package dist
+          cp target/release/ledger-review README.md package/
+          tar -czf dist/ledger-review-linux-x64.tar.gz -C package .
+      - name: Upload package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ledger-review-${{ matrix.platform }}
+          path: dist/ledger-review-*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ledger-review-*
+          merge-multiple: true
+          path: dist
+      - name: Publish all packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          test -s dist/ledger-review-windows-x64.zip
+          test -s dist/ledger-review-macos-universal.tar.gz
+          test -s dist/ledger-review-linux-x64.tar.gz
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "Release is already published."
+              exit 0
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "거래처 원장 대조 $GITHUB_REF_NAME"
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/ledger-review-* --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false
