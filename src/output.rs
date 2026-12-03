@@ -55,6 +55,15 @@ impl Report {
     pub fn source_sheet_name(&self, source: Location) -> &str {
         &self.ledger[source.sheet].name
     }
+
+    pub fn source_sheet(&self, entry: &PostingReference) -> &str {
+        let source = if entry.date.is_some() {
+            &self.ledger
+        } else {
+            &self.openings
+        };
+        &source[entry.source.sheet].name
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -412,6 +421,11 @@ fn workbook_summary(
         let caption = format!("코드 없는 전표 {}건", report.unassigned.len());
         ws.write_url(top, 6, local_url("코드_없는_전표", "A1", &caption))?;
     }
+    let truncation_count: usize = chosen.iter().map(|row| row.truncations.len()).sum();
+    if truncation_count != 0 {
+        let caption = format!("절사 차액 확인 {truncation_count}건");
+        ws.write_url(top, 8, local_url("절사_차액", "A1", &caption))?;
+    }
     top += 2;
     let categories: Vec<_> = Category::ALL
         .into_iter()
@@ -608,12 +622,97 @@ fn unassigned_sheet(wb: &mut Workbook, report: &Report, raw_ledger: &[String]) -
     Ok(())
 }
 
+fn truncations_sheet(
+    workbook: &mut Workbook,
+    chosen: &[&ResultRow],
+    raw_ledger: &[String],
+    raw_openings: &[String],
+) -> Result<()> {
+    let ws = workbook.add_worksheet();
+    ws.set_name("절사_차액")?;
+    ws.set_screen_gridlines(false);
+    let header = Format::new()
+        .set_bold()
+        .set_background_color(Color::RGB(INK))
+        .set_font_color(Color::White);
+    let money = Format::new().set_num_format(MONEY);
+    for (col, width) in [18., 14., 32., 18., 18., 16., 30., 27.]
+        .into_iter()
+        .enumerate()
+    {
+        ws.set_column_width(col as u16, width)?;
+    }
+    ws.write_row_with_format(
+        0,
+        0,
+        [
+            "계정과목",
+            "코드",
+            "거래처",
+            "발생액",
+            "지급액",
+            "차액",
+            "발생 원본",
+            "지급 원본",
+        ],
+        &header,
+    )?;
+    let mut target = 1;
+    for row in chosen {
+        for entry in &row.truncations {
+            ws.write_row(
+                target,
+                0,
+                [
+                    row.vendor.account.name(),
+                    &row.vendor.code,
+                    &row.vendor.name,
+                ],
+            )?;
+            for (col, amount) in [entry.accrued, entry.paid, entry.difference()]
+                .into_iter()
+                .enumerate()
+            {
+                ws.write_number_with_format(target, 3 + col as u16, amount as f64, &money)?;
+            }
+            for (col, posting) in [(6, &entry.charges[0]), (7, &entry.payment)] {
+                let sheets = if posting.date.is_some() {
+                    raw_ledger
+                } else {
+                    raw_openings
+                };
+                let date = posting
+                    .date
+                    .map_or("전기이월".to_owned(), |day| day.to_string());
+                let mut caption = format!("{date} · {}행", posting.source.row);
+                if col == 6 && entry.charges.len() > 1 {
+                    write!(&mut caption, " 외 {}건", entry.charges.len() - 1)?;
+                }
+                ws.write_url(
+                    target,
+                    col,
+                    local_url(
+                        &sheets[posting.source.sheet],
+                        &format!("A{}", posting.source.row),
+                        &caption,
+                    ),
+                )?;
+            }
+            target += 1;
+        }
+    }
+    ws.set_freeze_panes(1, 0)?;
+    ws.autofilter(0, 0, target - 1, 7)?;
+    Ok(())
+}
+
 pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Result<Vec<u8>> {
     let mut workbook = Workbook::new();
     let mut used: BTreeSet<String> = [
         "요약".into(),
         "잔액_확인근거".into(),
         "코드_없는_전표".into(),
+        "절사_차액".into(),
     ]
     .into_iter()
     .collect();
@@ -688,6 +787,9 @@ pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Res
             unassigned_sheet(&mut workbook, report, &raw_ledger)?;
         }
         evidence_sheet(&mut workbook, chosen, &raw_ledger, &raw_openings)?;
+        if chosen.iter().any(|row| !row.truncations.is_empty()) {
+            truncations_sheet(&mut workbook, chosen, &raw_ledger, &raw_openings)?;
+        }
         for (sheet, name) in report
             .ledger
             .iter()

@@ -5,6 +5,11 @@ $checkRoot = Join-Path $env:RUNNER_TEMP 'ledger-package-check'
 $appDir = Join-Path $checkRoot 'app'
 $env:LEDGER_WEBVIEW_DATA = Join-Path $checkRoot 'profile'
 $env:LEDGER_DESKTOP_STATUS = Join-Path $checkRoot 'desktop.log'
+$debugListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$debugListener.Start()
+$debugPort = $debugListener.LocalEndpoint.Port
+$debugListener.Stop()
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$debugPort"
 New-Item -ItemType Directory -Path $checkRoot -Force | Out-Null
 Expand-Archive -LiteralPath $Package -DestinationPath $appDir
 $app = Join-Path $appDir 'ledger-review.exe'
@@ -30,7 +35,7 @@ try {
         throw 'Desktop app did not serve its user interface.'
     }
     Write-Host 'Unpacked app opened its own Windows window and loaded the interface.'
-    python scripts/smoke.py $url $checkRoot
+    python scripts/smoke.py $url $checkRoot "http://127.0.0.1:$debugPort"
     if ($LASTEXITCODE -ne 0) { throw 'Unpacked app output checks failed.' }
 } finally {
     if (Test-Path $env:LEDGER_DESKTOP_STATUS) { Get-Content $env:LEDGER_DESKTOP_STATUS }

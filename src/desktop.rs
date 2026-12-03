@@ -14,23 +14,34 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
-    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
+    monitor::MonitorHandle,
+    platform::windows::{MonitorHandleExtWindows, WindowBuilderExtWindows, WindowExtWindows},
     window::{Window, WindowBuilder},
 };
 use uuid::Uuid;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER, ICoreWebView2_16,
 };
-use windows::core::Interface;
+use windows::{
+    Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        },
+        UI::WindowsAndMessaging::{GetCursorPos, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos},
+    },
+    core::Interface,
+};
 use wry::{
     NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 const APP_TITLE: &str = "거래처 원장 대조";
+const INTAKE_SIZE: LogicalSize<f64> = LogicalSize::new(460.0, 406.0);
 
 #[derive(Deserialize)]
 struct Request {
@@ -58,6 +69,83 @@ enum DesktopEvent {
     Prepared(u32, Result<Prepared, ApiError>),
     Saved(u32, std::io::Result<()>),
     Print(String),
+    Screen(Screen),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Intake,
+    Results,
+}
+
+fn work_area(monitor: &MonitorHandle) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    unsafe { GetMonitorInfoW(HMONITOR(monitor.hmonitor() as _), &mut info) }
+        .as_bool()
+        .then_some(info.rcWork)
+}
+
+fn cursor_monitor(target: &EventLoopWindowTarget<DesktopEvent>) -> Option<MonitorHandle> {
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+    let active = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    target
+        .available_monitors()
+        .find(|monitor| monitor.hmonitor() == active.0 as isize)
+}
+
+fn resize_for_screen(window: &Window, screen: Screen) {
+    if window.is_maximized() {
+        if screen == Screen::Results {
+            return;
+        }
+        window.set_maximized(false);
+    }
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+    else {
+        return;
+    };
+    let Some(area) = work_area(&monitor) else {
+        return;
+    };
+    let scale = window.scale_factor();
+    let inner = window.inner_size();
+    let outer = window.outer_size();
+    let requested = match screen {
+        Screen::Intake => INTAKE_SIZE,
+        Screen::Results => LogicalSize::new(1240.0, 840.0),
+    };
+    let physical: PhysicalSize<u32> = requested.to_physical(scale);
+    let border_x = outer.width.saturating_sub(inner.width) as i32;
+    let border_y = outer.height.saturating_sub(inner.height) as i32;
+    let margin = (14.0 * scale).round() as i32;
+    let work_width = area.right - area.left;
+    let work_height = area.bottom - area.top;
+    let width = (physical.width as i32 + border_x).min(work_width - 2 * margin);
+    let height = (physical.height as i32 + border_y).min(work_height - 2 * margin);
+    let (x, y) = match screen {
+        Screen::Intake => (area.right - margin - width, area.top + margin),
+        Screen::Results => (
+            area.left + (work_width - width) / 2,
+            area.top + (work_height - height) / 2,
+        ),
+    };
+    let _ = unsafe {
+        SetWindowPos(
+            HWND(window.hwnd() as _),
+            None,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    };
 }
 
 struct PrintWindow {
@@ -246,11 +334,16 @@ pub fn run() -> Result<()> {
     };
     std::fs::create_dir_all(&data_dir)?;
     let mut context = WebContext::new(Some(data_dir));
-    let window = WindowBuilder::new()
+    let mut builder = WindowBuilder::new()
         .with_title(APP_TITLE)
-        .with_inner_size(LogicalSize::new(1240.0, 840.0))
-        .with_min_inner_size(LogicalSize::new(440.0, 550.0))
-        .build(&event_loop)?;
+        .with_inner_size(INTAKE_SIZE)
+        .with_min_inner_size(LogicalSize::new(365.0, 315.0))
+        .with_visible(false);
+    if let Some(area) = cursor_monitor(&event_loop).as_ref().and_then(work_area) {
+        builder = builder.with_position(PhysicalPosition::new(area.left + 16, area.top + 16));
+    }
+    let window = builder.build(&event_loop)?;
+    resize_for_screen(&window, Screen::Intake);
     status("created native window");
 
     let ipc_url = index.clone();
@@ -270,10 +363,17 @@ pub fn run() -> Result<()> {
             }
         })
         .with_ipc_handler(move |event| {
-            if event.uri().to_string() == ipc_url
-                && let Ok(request) = serde_json::from_str(event.body())
-            {
-                let _ = ipc.send_event(DesktopEvent::Request(request));
+            if event.uri().to_string() == ipc_url {
+                let message = match event.body().as_str() {
+                    "intake" => Some(DesktopEvent::Screen(Screen::Intake)),
+                    "results" => Some(DesktopEvent::Screen(Screen::Results)),
+                    message => serde_json::from_str(message)
+                        .ok()
+                        .map(DesktopEvent::Request),
+                };
+                if let Some(message) = message {
+                    let _ = ipc.send_event(message);
+                }
             }
         })
         .build(&window)
@@ -281,6 +381,7 @@ pub fn run() -> Result<()> {
     status("created WebView2");
     window.set_visible(true);
     let mut print = None::<PrintWindow>;
+    let mut screen = Screen::Intake;
 
     event_loop.run(move |event, target, control| {
         *control = ControlFlow::Wait;
@@ -306,6 +407,10 @@ pub fn run() -> Result<()> {
                     let _ = worker
                         .send_event(DesktopEvent::Prepared(request_id, prepare(&app, request)));
                 });
+            }
+            Event::UserEvent(DesktopEvent::Screen(next)) if next != screen => {
+                resize_for_screen(&window, next);
+                screen = next;
             }
             Event::UserEvent(DesktopEvent::Prepared(id, Err(ApiError(_, message)))) => {
                 reply(&webview, id, Some(&message), false);

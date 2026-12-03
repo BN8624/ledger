@@ -48,7 +48,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check openpyxl==3.1.5
+          python -m pip install --disable-pip-version-check openpyxl==3.1.5 playwright==1.56.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           scripts/smoke-windows.ps1 -Package (Resolve-Path dist/ledger-review-windows-x64.zip)
       - name: Package macOS

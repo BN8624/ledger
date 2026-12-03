@@ -19,7 +19,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use model::{Cadence, Category, Period, ResultRow};
+use model::{Cadence, Category, Period, PostingReference, ResultRow};
 use output::Report;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -99,6 +99,31 @@ struct RowResponse<'a> {
     balance: i64,
     buckets: [i64; 4],
     reason: &'a str,
+    truncations: Vec<TruncationResponse<'a>>,
+}
+
+#[derive(Serialize)]
+struct SourceResponse<'a> {
+    date: Option<chrono::NaiveDate>,
+    sheet: &'a str,
+    row: usize,
+}
+
+fn posting_source<'a>(report: &'a Report, posting: &PostingReference) -> SourceResponse<'a> {
+    SourceResponse {
+        date: posting.date,
+        sheet: report.source_sheet(posting),
+        row: posting.source.row,
+    }
+}
+
+#[derive(Serialize)]
+struct TruncationResponse<'a> {
+    accrued: i64,
+    paid: i64,
+    difference: i64,
+    charges: Vec<SourceResponse<'a>>,
+    payment: SourceResponse<'a>,
 }
 
 #[derive(Serialize)]
@@ -135,6 +160,21 @@ fn show_report(id: &str, report: &Report) -> Response {
             balance: row.balance,
             buckets: row.buckets,
             reason: &row.reason,
+            truncations: row
+                .truncations
+                .iter()
+                .map(|entry| TruncationResponse {
+                    accrued: entry.accrued,
+                    paid: entry.paid,
+                    difference: entry.difference(),
+                    charges: entry
+                        .charges
+                        .iter()
+                        .map(|posting| posting_source(report, posting))
+                        .collect(),
+                    payment: posting_source(report, &entry.payment),
+                })
+                .collect(),
         })
         .collect();
     let info = ReviewResponse {

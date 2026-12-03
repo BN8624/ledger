@@ -50,6 +50,13 @@ impl Item {
         self.date.map(month_index)
     }
 
+    fn posting_reference(&self) -> PostingReference {
+        PostingReference {
+            source: self.source,
+            date: self.date,
+        }
+    }
+
     fn reference(&self) -> String {
         let book = if self.kind == Kind::Opening {
             "초기이월"
@@ -279,6 +286,120 @@ fn match_months(items: &mut [Item], charges: &[usize], settlements: &[usize]) {
     }
 }
 
+fn match_truncations(
+    items: &mut [Item],
+    charges: &[usize],
+    settlements: &[usize],
+) -> Vec<(Vec<usize>, usize, Truncation)> {
+    let eligible: Vec<_> = charges
+        .iter()
+        .copied()
+        .filter(|&i| items[i].left == items[i].amount && !items[i].uncertain)
+        .collect();
+    let mut by_payment = BTreeMap::<i64, Vec<Vec<usize>>>::new();
+    let groups = month_groups(items, charges);
+    for group in
+        eligible
+            .iter()
+            .map(|&i| vec![i])
+            .chain(groups.into_values().filter(|group| {
+                group.len() > 1 && group.iter().all(|i| eligible.binary_search(i).is_ok())
+            }))
+    {
+        let accrued = sum(items, &group);
+        let difference = accrued % 1000;
+        if difference != 0 && accrued >= 1000 {
+            by_payment
+                .entry(accrued - difference)
+                .or_default()
+                .push(group);
+        }
+    }
+
+    let mut proposals = Vec::new();
+    let mut occurrences = vec![0usize; items.len()];
+    for &payment in settlements {
+        let paid = -items[payment].left;
+        let Some(groups) = by_payment.get(&paid) else {
+            continue;
+        };
+        let mut candidates = groups
+            .iter()
+            .filter(|group| group.iter().all(|&i| items[i].date <= items[payment].date));
+        if let Some(group) = candidates.next() {
+            let other = candidates.next();
+            // A charge that could explain multiple payments must stay open for review.
+            for &i in group
+                .iter()
+                .chain(other.into_iter().flatten())
+                .chain(candidates.flatten())
+            {
+                occurrences[i] += 1;
+            }
+            if other.is_none() {
+                proposals.push((group, payment));
+            }
+        }
+    }
+
+    let mut matched = Vec::new();
+    for (group, payment) in proposals {
+        if group.iter().any(|&i| occurrences[i] != 1) {
+            continue;
+        }
+        let truncation = Truncation {
+            accrued: sum(items, group),
+            paid: -items[payment].left,
+            charges: group
+                .iter()
+                .map(|&i| items[i].posting_reference())
+                .collect(),
+            payment: items[payment].posting_reference(),
+        };
+        // A separate payment of the remainder can explain the difference without truncation.
+        if settlements.iter().any(|&i| {
+            items[i].date >= items[payment].date && items[i].left == -truncation.difference()
+        }) {
+            continue;
+        }
+        for &charge in group {
+            let amount = items[charge].left.min(-items[payment].left);
+            if amount > 0 {
+                pair(items, charge, payment, amount, "천 원 미만 절사 차액 확인");
+            }
+        }
+        matched.push((group.clone(), payment, truncation));
+    }
+    matched
+}
+
+fn card_ledger(name: &str) -> bool {
+    let name: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+    let name = name.trim_start_matches("(주)").trim_start_matches('㈜');
+    let label = name.split(['(', '[']).next().unwrap_or(name);
+    label.ends_with("체크카드")
+        || label.ends_with("신용카드")
+        || name.ends_with("카드(지출)")
+        || matches!(
+            label,
+            "BC카드"
+                | "비씨카드"
+                | "국민카드"
+                | "KB국민카드"
+                | "농협카드"
+                | "NH농협카드"
+                | "신한카드"
+                | "삼성카드"
+                | "롯데카드"
+                | "현대카드"
+                | "우리카드"
+                | "하나카드"
+                | "씨티카드"
+                | "기업카드"
+                | "수협카드"
+        )
+}
+
 fn match_single_difference(items: &mut [Item], charges: &[usize], settlements: &[usize]) {
     let left: Vec<_> = charges
         .iter()
@@ -406,11 +527,28 @@ pub fn review(vendor: Vendor, end: NaiveDate) -> Option<ResultRow> {
     match_amounts(&mut items, &charges, &settlements);
     match_opening_batch(&mut items, &charges, &settlements);
     match_months(&mut items, &charges, &settlements);
+    let truncations = if card_ledger(&vendor.name) {
+        Vec::new()
+    } else {
+        match_truncations(&mut items, &charges, &settlements)
+    };
     match_single_difference(&mut items, &charges, &settlements);
+    let truncations: Vec<_> = truncations
+        .into_iter()
+        .filter(|(group, _, entry)| sum(&items, group) == entry.difference())
+        .collect();
 
     let remaining: BTreeSet<_> = (0..items.len()).filter(|&i| items[i].left != 0).collect();
     let open: Vec<_> = remaining.iter().map(|&i| &items[i]).collect();
-    let (category, reason) = classify(&items, &open, balance, vendor.opening, end);
+    let (mut category, mut reason) = classify(&items, &open, balance, vendor.opening, end);
+    if !truncations.is_empty() {
+        if category == Category::Review {
+            reason = format!("절사 차액 확인 · {reason}");
+        } else {
+            reason = "천 원 미만 절사 차액이 남았는지 확인하세요.".into();
+        }
+        category = Category::Review;
+    }
     let current = month_index(end);
     let mut buckets = [0; 4];
     for i in &open {
@@ -427,6 +565,11 @@ pub fn review(vendor: Vendor, end: NaiveDate) -> Option<ResultRow> {
         .iter()
         .copied()
         .chain(remaining.iter().filter_map(|&i| items[i].difference_pair))
+        .chain(
+            truncations
+                .iter()
+                .flat_map(|(group, payment, _)| group.iter().copied().chain([*payment])),
+        )
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|i| items[i].evidence())
@@ -438,12 +581,79 @@ pub fn review(vendor: Vendor, end: NaiveDate) -> Option<ResultRow> {
         buckets,
         reason,
         evidence,
+        truncations: truncations.into_iter().map(|(_, _, entry)| entry).collect(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_multiple_truncations_alongside_a_new_unpaid_charge() {
+        let vendor = receivable(
+            0,
+            &[
+                (5, 3, 750_200),
+                (5, 4, -750_000),
+                (6, 2, 310_600),
+                (6, 3, -310_000),
+                (11, 6, 182_600),
+            ],
+        );
+        let row = review(vendor, day(11, 30)).unwrap();
+        assert_eq!(row.category, Category::Review);
+        assert_eq!(row.balance, 183_400);
+        assert_eq!(row.buckets, [0, 800, 0, 182_600]);
+        assert_eq!(
+            row.truncations
+                .iter()
+                .map(Truncation::difference)
+                .collect::<Vec<_>>(),
+            [200, 600]
+        );
+        assert_eq!(row.truncations[0].payment.date, Some(day(5, 4)));
+    }
+
+    #[test]
+    fn finds_truncation_on_one_months_combined_payment() {
+        let vendor = receivable(0, &[(9, 2, 270_150), (9, 12, 480_050), (10, 5, -750_000)]);
+        let row = review(vendor, day(11, 30)).unwrap();
+        let [entry] = row.truncations.as_slice() else {
+            panic!("expected one payment");
+        };
+        assert_eq!(entry.charges.len(), 2);
+        assert_eq!(entry.difference(), 200);
+    }
+
+    #[test]
+    fn card_ledger_is_excluded_from_truncation_notices() {
+        let mut vendor = receivable(0, &[(9, 2, 11_880), (9, 3, -11_000)]);
+        vendor.name = "우리비씨체크카드".into();
+        assert!(review(vendor, day(11, 30)).unwrap().truncations.is_empty());
+    }
+
+    #[test]
+    fn skips_ambiguous_payments_and_differences_that_do_not_match_the_truncation() {
+        for postings in [
+            &[(8, 2, 750_200), (8, 5, 750_800), (9, 2, -750_000)][..],
+            &[(8, 2, 750_200), (8, 5, -750_100)],
+            &[(8, 2, 750_200), (8, 5, -749_000)],
+            &[
+                (8, 2, 750_200),
+                (8, 5, -750_000),
+                (9, 1, -200),
+                (11, 2, 8_000),
+            ],
+        ] {
+            assert!(
+                review(receivable(0, postings), day(11, 30))
+                    .unwrap()
+                    .truncations
+                    .is_empty()
+            );
+        }
+    }
 
     fn day(m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, m, d).unwrap()

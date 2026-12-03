@@ -48,6 +48,10 @@
           </table>
         </div>
         <div id="registered-panel">
+          <div id="anomaly-views" class="anomaly-views" role="group" aria-label="이상거래 보기" hidden>
+            <button class="ledger-account" type="button" data-anomaly="all" aria-pressed="true">전체 이상거래</button>
+            <button class="ledger-account" type="button" data-anomaly="truncation" aria-pressed="false">절사 차액 확인 <span id="truncation-count"></span></button>
+          </div>
           <div class="filter-bar">
             <label class="search-label"><span class="sr">거래처 찾기</span><input id="search" type="search" placeholder="거래처명 또는 코드 검색"></label>
             <label><span class="sr">계정과목</span><select id="account"><option value="">모든 계정</option></select></label>
@@ -61,8 +65,8 @@
             </div>
           </div>
           <div class="table-wrap">
-            <table>
-              <thead><tr><th><input id="select-all" type="checkbox" aria-label="목록의 원장 전체 선택"></th><th>거래처</th><th>계정과목</th><th>잔액 유형</th><th class="money">마감 잔액</th><th>확인 사유</th></tr></thead>
+            <table id="vendor-list">
+              <thead><tr><th><input id="select-all" type="checkbox" aria-label="목록의 원장 전체 선택"></th><th>거래처</th><th>계정과목</th><th id="posting-heading">잔액 유형</th><th id="payment-heading" class="money">마감 잔액</th><th id="reason-heading">확인 사유</th></tr></thead>
               <tbody id="vendors"></tbody>
             </table>
           </div>

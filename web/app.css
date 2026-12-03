@@ -30,11 +30,13 @@ h2 { font-size: 19px; letter-spacing: -.035em; line-height: 1.35; }
 button, input, select { font: inherit; }
 input[type="search"], select { height: 40px; border: 1px solid #cbd9cf; border-radius: 8px; background: #fff; color: var(--ink); min-width: 0; padding: 0 10px; }
 input:focus-visible, select:focus-visible, button:focus-visible, .dropzone:focus-within { outline: 3px solid #80b79d; outline-offset: 2px; }
-.start-panel { max-width: 640px; margin: 60px auto 0; padding: 18px; }
-.dropzone { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 8px; padding: 24px 12px; min-height: 176px; text-align: center; border: 1px dashed #91b3a2; border-radius: 11px; background: #f6faf7; cursor: pointer; }
+.start-panel { max-width: 510px; margin: 20px auto 0; padding: 14px; }
+body:has(#review-form:not([hidden])) .brand { height: 49px; }
+main:has(#review-form:not([hidden])).wrap { padding: 0 16px 16px; }
+.dropzone { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 7px; padding: 16px 10px; min-height: 153px; text-align: center; border: 1px dashed #91b3a2; border-radius: 11px; background: #f6faf7; cursor: pointer; }
 .dropzone:hover, .dropzone.dragging { border-color: var(--accent); background: #e8f4eb; }
 .dropzone input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
-.dropzone strong { font-size: clamp(16px, 3vw, 22px); letter-spacing: -.045em; line-height: 1.35; }
+.dropzone strong { font-size: clamp(16px, 4.4vw, 21px); letter-spacing: -.045em; line-height: 1.35; }
 .dropzone span:not(.drop-icon) { font-size: 13px; color: var(--sub); }
 .drop-icon { display: grid; place-items: center; width: 40px; aspect-ratio: 1; border-radius: 10px; background: var(--tint); color: var(--accent); font-size: 24px; margin-bottom: 4px; }
 .file-list { display: grid; gap: 6px; padding: 0; margin: 11px 0 0; list-style: none; }
@@ -63,6 +65,8 @@ button.secondary:hover:not(:disabled) { background: var(--tint); }
 .tab { background: none; color: var(--sub); border: 0; border-bottom: 3px solid transparent; padding: 13px 10px 10px; font-weight: 700; }
 .tab[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); }
 .tab span { margin-left: 3px; font-size: 12px; font-weight: 560; }
+.anomaly-views { display: flex; gap: 7px; padding: 10px 15px 0; flex-wrap: wrap; }
+.anomaly-views span { margin-left: 3px; font-variant-numeric: tabular-nums; }
 .filter-bar { display: flex; gap: 8px; padding: 12px 15px; flex-wrap: wrap; }
 .filter-bar select, .filter-bar input { height: 36px; font-size: 13px; }
 .search-label input { width: min(230px, 100%); }
@@ -72,11 +76,14 @@ button.secondary:hover:not(:disabled) { background: var(--tint); }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { padding: 10px 9px; text-align: left; border-bottom: 1px solid #e8eee8; }
 th { color: var(--sub); font-size: 12px; white-space: nowrap; }
-#registered-panel td:nth-child(2) { min-width: 135px; }
-#registered-panel td:nth-child(3), #registered-panel td:nth-child(4) { white-space: nowrap; }
-#registered-panel td:nth-child(6) { color: var(--sub); min-width: 150px; }
-#registered-panel td:first-child, #registered-panel th:first-child { width: 38px; padding-left: 15px; }
+#vendor-list:not(.truncation-list) td:nth-child(2), .truncation-list td:has(.row-action) { min-width: 135px; }
+#vendor-list:not(.truncation-list) td:nth-child(3), #vendor-list:not(.truncation-list) td:nth-child(4) { white-space: nowrap; }
+#vendor-list:not(.truncation-list) td:nth-child(6) { color: var(--sub); min-width: 150px; }
+#vendor-list td:has(input), #vendor-list th:first-child { width: 38px; padding-left: 15px; }
 #registered-panel td:last-child { padding-right: 15px; }
+.truncation-list th:nth-child(4) { text-align: right; }
+.truncation-list td { vertical-align: top; }
+.posting-source { display: block; color: var(--sub); font-weight: 450; font-size: 11px; margin-top: 4px; }
 td .code { display: block; color: var(--sub); font-size: 11px; margin-top: 3px; }
 td.money { white-space: nowrap; font-weight: 740; }
 .money { text-align: right; font-variant-numeric: tabular-nums; }
@@ -112,7 +119,6 @@ dialog .close:hover { background: var(--tint); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 760px) {
   .wrap { padding-inline: 15px; }
-  .start-panel { margin-top: 28px; padding: 13px; }
   .result-heading, .selection-bar { align-items: flex-start; flex-direction: column; }
 }
 

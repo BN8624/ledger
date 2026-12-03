@@ -52,7 +52,8 @@ function takeFiles(incoming) {
     showError('엑셀 파일(.xls, .xlsx)을 넣으세요.');
     return;
   }
-  const next = incoming.length >= 2 || state.report ? incoming : [...files, ...incoming];
+  const wasShowingResults = state.report !== null;
+  const next = incoming.length >= 2 || wasShowingResults ? incoming : [...files, ...incoming];
   if (next.length > 2) {
     showError('파일 두 개를 넣으세요. 바꿀 파일은 ×를 눌러 빼세요.');
     return;
@@ -66,6 +67,7 @@ function takeFiles(incoming) {
   state.report = null;
   $('results').hidden = true;
   $('review-form').hidden = false;
+  if (wasShowingResults) setDesktopScreen('intake');
   showError();
   renderFiles();
 }
@@ -95,10 +97,15 @@ $('change-files').addEventListener('click', () => {
   state.report = null;
   $('results').hidden = true;
   $('review-form').hidden = false;
+  setDesktopScreen('intake');
   showError();
   renderFiles();
   $('files').focus();
 });
+
+function setDesktopScreen(screen) {
+  if (window.ledgerDesktop) window.ipc.postMessage(screen);
+}
 
 async function checkedFetch(url, options) {
   const response = await fetch(url, options);
@@ -132,12 +139,14 @@ $('review-form').addEventListener('submit', async (event) => {
     state.report = await (await checkedFetch('/api/review', { method: 'POST', body: form })).json();
     state.view = state.report.rows.some((row) => row.category !== 4) ? 'typed'
       : state.report.unassigned.length && !state.report.rows.length ? 'unassigned' : 'anomaly';
+    state.anomalyView = 'all';
     $('search').value = '';
     $('account').value = '';
     $('category').value = '';
     $('review-form').hidden = true;
     $('results').hidden = false;
     showResults();
+    setDesktopScreen('results');
     window.scrollTo(0, 0);
   } catch (error) {
     showError(error.message);
@@ -177,6 +186,7 @@ function showResults() {
   for (const row of report.rows) counts[row.category - 1]++;
   document.querySelector('[data-view="typed"] span').textContent = counts[0] + counts[1] + counts[2];
   document.querySelector('[data-view="anomaly"] span').textContent = counts[3];
+  $('truncation-count').textContent = `${report.rows.reduce((count, row) => count + row.truncations.length, 0)}건`;
   drawRows();
 }
 
@@ -192,18 +202,31 @@ function drawRows() {
   $('registered-panel').hidden = unassigned;
   $('unassigned-panel').hidden = !unassigned;
   if (unassigned) return;
-  $('category-filter').hidden = state.view === 'anomaly';
+  const anomaly = state.view === 'anomaly';
+  const truncation = anomaly && state.anomalyView === 'truncation';
+  $('category-filter').hidden = anomaly;
+  $('anomaly-views').hidden = !anomaly;
+  for (const tab of document.querySelectorAll('[data-anomaly]')) {
+    tab.setAttribute('aria-pressed', String(tab.dataset.anomaly === state.anomalyView));
+  }
+  $('vendor-list').classList.toggle('truncation-list', truncation);
+  $('posting-heading').textContent = truncation ? '발생액 및 원본' : '잔액 유형';
+  $('payment-heading').textContent = truncation ? '지급액 및 원본' : '마감 잔액';
+  $('reason-heading').textContent = truncation ? '차액' : '확인 사유';
+  $('reason-heading').classList.toggle('money', truncation);
   const search = $('search').value.trim().toLowerCase();
   const account = $('account').value;
   const category = Number($('category').value);
   state.visible = state.report.rows.filter((row) => {
-    const group = state.view === 'anomaly' ? row.category === 4 : row.category !== 4;
+    const group = anomaly ? row.category === 4 : row.category !== 4;
     return group && (!account || row.account_code === account)
-      && (state.view === 'anomaly' || !category || row.category === category)
+      && (anomaly || !category || row.category === category)
+      && (!truncation || row.truncations.length)
       && (!search || `${row.name} ${row.vendor_code}`.toLowerCase().includes(search));
   });
   state.selected.clear();
-  $('vendors').replaceChildren(...state.visible.map((row) => {
+  const rows = document.createDocumentFragment();
+  for (const row of state.visible) {
     const tr = node('tr');
     const checkbox = node('input');
     checkbox.type = 'checkbox';
@@ -222,16 +245,42 @@ function drawRows() {
     action.setAttribute('aria-label', `${row.name} 원장 열기`);
     action.addEventListener('click', () => showVendor(row));
     vendor.append(action, node('span', row.vendor_code, 'code'));
-    tr.append(select, vendor, node('td', row.account), node('td', categories[row.category - 1]),
-      node('td', `${formatMoney.format(row.balance)}원`, 'money'), node('td', row.reason));
-    return tr;
-  }));
+    const accountCell = node('td', row.account);
+    tr.append(select, vendor, accountCell);
+    rows.append(tr);
+    if (truncation) {
+      select.rowSpan = vendor.rowSpan = accountCell.rowSpan = row.truncations.length;
+      for (const [index, entry] of row.truncations.entries()) {
+        const line = index === 0 ? tr : node('tr');
+        line.append(truncationCell(entry.accrued, entry.charges), truncationCell(entry.paid, [entry.payment]),
+          node('td', `${formatMoney.format(entry.difference)}원`, 'money'));
+        if (index) rows.append(line);
+      }
+    } else {
+      tr.append(node('td', categories[row.category - 1]),
+        node('td', `${formatMoney.format(row.balance)}원`, 'money'), node('td', row.reason));
+    }
+  }
+  $('vendors').replaceChildren(rows);
   $('empty').hidden = state.visible.length !== 0;
+  $('empty').textContent = truncation ? '이 조건에 해당하는 절사 차액이 없습니다.' : '이 조건에 해당하는 거래처원장이 없습니다.';
   syncSelection();
+}
+
+function truncationCell(amount, sources) {
+  const cell = node('td', `${formatMoney.format(amount)}원`, 'money');
+  for (const source of sources) {
+    const date = source.date || '초기이월';
+    cell.append(node('span', `${date} · ${source.sheet} ${source.row}행`, 'posting-source'));
+  }
+  return cell;
 }
 
 for (const tab of document.querySelectorAll('[data-view]')) {
   tab.addEventListener('click', () => { state.view = tab.dataset.view; drawRows(); });
+}
+for (const tab of document.querySelectorAll('[data-anomaly]')) {
+  tab.addEventListener('click', () => { state.anomalyView = tab.dataset.anomaly; drawRows(); });
 }
 $('search').addEventListener('input', drawRows);
 $('account').addEventListener('change', drawRows);

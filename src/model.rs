@@ -216,6 +216,26 @@ pub struct Evidence {
     pub note: String,
 }
 
+#[derive(Debug)]
+pub struct PostingReference {
+    pub source: Location,
+    pub date: Option<NaiveDate>,
+}
+
+#[derive(Debug)]
+pub struct Truncation {
+    pub charges: Vec<PostingReference>,
+    pub payment: PostingReference,
+    pub accrued: i64,
+    pub paid: i64,
+}
+
+impl Truncation {
+    pub fn difference(&self) -> i64 {
+        self.accrued - self.paid
+    }
+}
+
 pub struct ResultRow {
     pub vendor: Vendor,
     pub category: Category,
@@ -223,4 +243,5 @@ pub struct ResultRow {
     pub buckets: [i64; 4],
     pub reason: String,
     pub evidence: Vec<Evidence>,
+    pub truncations: Vec<Truncation>,
 }
