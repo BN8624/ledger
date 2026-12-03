@@ -195,6 +195,7 @@ fn print_window(
 }
 
 pub fn show_error(message: &str) {
+    status(&format!("error: {message}"));
     rfd::MessageDialog::new()
         .set_title(APP_TITLE)
         .set_level(rfd::MessageLevel::Error)
@@ -202,7 +203,19 @@ pub fn show_error(message: &str) {
         .show();
 }
 
+fn status(message: &str) {
+    if let Some(path) = std::env::var_os("LEDGER_DESKTOP_STATUS")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
 pub fn run() -> Result<()> {
+    status("starting desktop application");
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
     let bridge = event_loop.create_proxy();
     let app = App::default();
@@ -212,6 +225,7 @@ pub fn run() -> Result<()> {
     let address = listener.local_addr()?;
     let root = format!("http://{address}");
     let index = format!("{root}/");
+    status(&format!("interface address: {index}"));
     let server = router(app.clone()).merge(
         Router::new()
             .route("/desktop/print/{token}", get(preview_page))
@@ -221,19 +235,23 @@ pub fn run() -> Result<()> {
         let _ = axum::serve(listener, server).await;
     });
 
-    let data_dir =
-        std::env::var_os("LOCALAPPDATA").context("Windows 로컬 데이터 폴더를 찾을 수 없습니다.")?;
-    let data_dir = PathBuf::from(data_dir)
+    let data_dir = match std::env::var_os("LEDGER_WEBVIEW_DATA").map(PathBuf::from) {
+        Some(path) => path,
+        None => PathBuf::from(
+            std::env::var_os("LOCALAPPDATA")
+                .context("Windows 로컬 데이터 폴더를 찾을 수 없습니다.")?,
+        )
         .join("Ledger Review")
-        .join("WebView2");
+        .join("WebView2"),
+    };
     std::fs::create_dir_all(&data_dir)?;
     let mut context = WebContext::new(Some(data_dir));
     let window = WindowBuilder::new()
         .with_title(APP_TITLE)
         .with_inner_size(LogicalSize::new(1240.0, 840.0))
         .with_min_inner_size(LogicalSize::new(440.0, 550.0))
-        .with_visible(false)
         .build(&event_loop)?;
+    status("created native window");
 
     let ipc_url = index.clone();
     let navigation_url = index.clone();
@@ -245,6 +263,11 @@ pub fn run() -> Result<()> {
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_navigation_handler(move |url| url == navigation_url)
         .with_initialization_script("window.ledgerDesktop = true;")
+        .with_on_page_load_handler(|event, _| {
+            if matches!(event, PageLoadEvent::Finished) {
+                status("loaded interface");
+            }
+        })
         .with_ipc_handler(move |event| {
             if event.uri().to_string() == ipc_url
                 && let Ok(request) = serde_json::from_str(event.body())
@@ -254,6 +277,7 @@ pub fn run() -> Result<()> {
         })
         .build(&window)
         .context("앱 창을 열 수 없습니다. Microsoft Edge WebView2 Runtime을 확인하세요.")?;
+    status("created WebView2");
     window.set_visible(true);
     let mut print = None::<PrintWindow>;
 

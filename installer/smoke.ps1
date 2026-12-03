@@ -3,10 +3,11 @@ param([Parameter(Mandatory = $true)][string] $Installer)
 $ErrorActionPreference = 'Stop'
 $checkRoot = Join-Path $env:RUNNER_TEMP 'ledger-install-check'
 $installDir = Join-Path $checkRoot 'install'
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9239'
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9239 --disable-gpu'
 # Isolate the profile from developer and other CI runs.
-$env:LOCALAPPDATA = Join-Path $checkRoot 'profile'
-New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force | Out-Null
+$env:LEDGER_WEBVIEW_DATA = Join-Path $checkRoot 'profile'
+$env:LEDGER_DESKTOP_STATUS = Join-Path $checkRoot 'desktop.log'
+New-Item -ItemType Directory -Path $checkRoot -Force | Out-Null
 $setup = Start-Process -FilePath $Installer -ArgumentList @(
     '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`""
 ) -Wait -PassThru
@@ -25,7 +26,7 @@ try {
         $process.Refresh()
         if ($process.HasExited) { throw 'Desktop app exited while loading.' }
         try {
-            $target = Invoke-RestMethod 'http://127.0.0.1:9239/json/list' |
+            $target = (Invoke-RestMethod 'http://127.0.0.1:9239/json/list' -TimeoutSec 2) |
                 Where-Object { $_.url -match '^http://127\.0\.0\.1:\d+/$' } |
                 Select-Object -First 1
         } catch {
@@ -34,7 +35,7 @@ try {
         if ($target -and $process.MainWindowHandle -ne 0 -and $process.MainWindowTitle -eq '거래처 원장 대조') { break }
     }
     if (!$target -or $process.MainWindowHandle -eq 0 -or $process.MainWindowTitle -ne '거래처 원장 대조') {
-        throw 'Installed app did not load its own desktop window.'
+        throw "Installed app did not load its desktop UI (window=$($process.MainWindowHandle), title=$($process.MainWindowTitle), target=$($target.url))."
     }
     if ((Invoke-WebRequest $target.url).Content -notlike '*거래처 원장 대조*') {
         throw 'Desktop app did not serve its user interface.'
@@ -43,6 +44,7 @@ try {
     python installer/smoke.py $process.Id $checkRoot
     if ($LASTEXITCODE -ne 0) { throw 'Installed app output checks failed.' }
 } finally {
+    if (Test-Path $env:LEDGER_DESKTOP_STATUS) { Get-Content $env:LEDGER_DESKTOP_STATUS }
     if (!$process.HasExited) {
         Stop-Process -Id $process.Id -Force
         $process.WaitForExit()
