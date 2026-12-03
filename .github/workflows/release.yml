@@ -1,4 +1,4 @@
-name: Build and publish desktop release
+name: Build and publish Windows release
 
 on:
   push:
@@ -15,18 +15,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-x64
-            runner: windows-latest
-          - platform: macos-universal
-            runner: macos-latest
-          - platform: linux-x64
-            runner: ubuntu-22.04
-    runs-on: ${{ matrix.runner }}
+    name: Build Windows app
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -35,52 +25,32 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Run tests
         run: cargo +stable test --locked
-      - name: Package Windows
-        if: runner.os == 'Windows'
+      - name: Review, export and preview a large ledger in WebView2
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          python -m pip install --disable-pip-version-check openpyxl==3.1.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LEDGER_LARGE_FIXTURE = Join-Path $env:RUNNER_TEMP ledger-large
+          python scripts/large-fixture.py $env:LEDGER_LARGE_FIXTURE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --release --locked desktop::tests::large_ledger_through_webview -- --ignored --nocapture
+      - name: Package
         shell: pwsh
         run: |
-          cargo +stable test --release --locked --features windows-desktop desktop::tests::window_fits_intake_and_results
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable build --release --locked --features windows-desktop
+          cargo +stable build --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path package, dist
           Copy-Item target/release/ledger-review.exe, README.md package/
           Compress-Archive -Path package/* -DestinationPath dist/ledger-review-windows-x64.zip
-      - name: Test unpacked Windows app
-        if: runner.os == 'Windows'
+      - name: Test unpacked app
         shell: pwsh
-        run: |
-          python -m pip install --disable-pip-version-check openpyxl==3.1.5
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          scripts/smoke-windows.ps1 -Package (Resolve-Path dist/ledger-review-windows-x64.zip)
-      - name: Package macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
-          cargo +stable build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
-          mkdir -p package dist
-          lipo -create target/{aarch64,x86_64}-apple-darwin/release/ledger-review -output package/ledger-review
-          cp README.md package/
-          cat > package/start-ledger.command <<'EOF'
-          #!/bin/sh
-          exec "$(dirname "$0")/ledger-review" --open
-          EOF
-          chmod +x package/ledger-review package/start-ledger.command
-          tar -czf dist/ledger-review-macos-universal.tar.gz -C package .
-      - name: Package Linux
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cargo +stable build --release --locked
-          mkdir -p package dist
-          cp target/release/ledger-review README.md package/
-          tar -czf dist/ledger-review-linux-x64.tar.gz -C package .
+        run: scripts/smoke-windows.ps1 -Package (Resolve-Path dist/ledger-review-windows-x64.zip)
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ledger-review-${{ matrix.platform }}
-          path: dist/ledger-review-*
+          name: ledger-review-windows-x64
+          path: dist/ledger-review-windows-x64.zip
           if-no-files-found: error
 
   publish:
@@ -93,18 +63,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          pattern: ledger-review-*
-          merge-multiple: true
+          name: ledger-review-windows-x64
           path: dist
-      - name: Publish all packages
+      - name: Publish package
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           test -s dist/ledger-review-windows-x64.zip
-          test -s dist/ledger-review-macos-universal.tar.gz
-          test -s dist/ledger-review-linux-x64.tar.gz
           if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
             if [[ "$draft" != true ]]; then
               echo "Release is already published."
@@ -113,5 +80,5 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "거래처 원장 대조 $GITHUB_REF_NAME"
           fi
-          gh release upload "$GITHUB_REF_NAME" dist/ledger-review-* --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/ledger-review-windows-x64.zip --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false

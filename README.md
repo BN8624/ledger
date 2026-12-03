@@ -1,39 +1,28 @@
 # 거래처 원장 대조
 
-부가세 신고 전 거래처별 잔액을 점검하고, 거래처에 전달할 원장을 인쇄하거나 엑셀로 저장하는 로컬 Rust 앱입니다.
+부가세 신고 전 거래처별 잔액을 점검하고, 거래처에 전달할 원장을 인쇄하거나 엑셀로 저장하는 Windows 데스크톱 앱입니다.
 
-## Windows에서 실행
+## 실행
 
 [GitHub Releases](https://github.com/BN8624/ledger/releases/latest)에서 `ledger-review-windows-x64.zip`을 받아 압축을 풀고 `ledger-review.exe`를 실행합니다. Windows 10·11 x64의 전용 앱 창에서 원장 대조, 저장, 인쇄를 할 수 있습니다. 화면을 표시하는 Windows 구성 요소인 Edge WebView2 Runtime이 필요합니다.
 
-파일을 넣는 작은 창은 작업 화면 오른쪽 위에 열립니다. 대조가 끝나면 같은 창이 넓어지고, **파일 바꾸기**를 누르면 작은 창으로 돌아옵니다.
+파일을 넣는 작은 창은 작업 화면 오른쪽 위에 열립니다. 대조가 끝나면 같은 창이 넓어지고, **파일 바꾸기**를 누르면 작은 창으로 돌아옵니다. 앱 창을 닫으면 현재 검토 세션이 종료됩니다.
 
-## macOS와 Linux에서 실행
+`.xls`, `.xlsx`, `.xlsm` 파일을 하나당 최대 64MB(64MiB)까지 읽습니다.
 
-[GitHub Releases](https://github.com/BN8624/ledger/releases/latest)에서 운영체제에 해당하는 압축 파일을 내려받아 풉니다.
+회계 파일은 앱 안에서만 처리합니다. 앱은 네트워크 포트를 열지 않으므로 같은 PC의 다른 프로그램이나 웹 페이지가 앱에 접속할 수 없습니다.
 
-| 운영체제 | 실행 방법 |
-| --- | --- |
-| macOS Apple Silicon·Intel | `start-ledger.command`를 실행합니다. |
-| Linux x64 | 압축을 푼 폴더에서 `./ledger-review --open`을 실행합니다. |
-
-기본 브라우저에서 앱이 열립니다. 실행 창을 닫으면 앱과 현재 검토 세션이 종료됩니다. 회계 파일은 앱을 실행한 PC에서 처리합니다.
-
-GitHub Actions에서 `v1.2.3` 같은 버전 태그가 올라오면 세 운영체제에서 테스트하고 Windows·macOS·Linux 압축 파일을 GitHub Releases에 게시합니다.
+GitHub Actions에서 `v1.2.3` 같은 버전 태그가 올라오면 Windows에서 테스트하고 압축 파일을 GitHub Releases에 게시합니다.
 
 ## 소스에서 실행
 
-Rust를 설치한 PC에서 저장소를 내려받고 실행합니다.
+Rust를 설치한 Windows PC에서 저장소를 내려받고 실행합니다.
 
 ```sh
 git clone https://github.com/BN8624/ledger.git
 cd ledger
 cargo run --release --locked
 ```
-
-같은 PC의 브라우저에서 [거래처 원장 대조](http://127.0.0.1:3000)를 엽니다. 브라우저 인쇄 창에서 프린터를 선택합니다. 기본 서버 주소는 루프백이며, 실행 중인 프로그램을 종료하면 현재 검토 세션도 종료됩니다.
-
-Windows에서 전용 앱 창으로 빌드할 때는 `cargo run --release --locked --features windows-desktop`을 사용합니다.
 
 ## 검토 흐름
 
@@ -62,4 +51,11 @@ Windows에서 전용 앱 창으로 빌드할 때는 `cargo run --release --locke
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+```
+
+Windows가 아닌 PC에서도 대조·엑셀·인쇄 테스트는 위 명령으로 실행할 수 있습니다. 앱 창 코드는 Windows 대상으로 검사만 할 수 있습니다.
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```

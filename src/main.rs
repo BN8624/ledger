@@ -1,25 +1,25 @@
-#![cfg_attr(
-    all(windows, feature = "windows-desktop", not(test)),
-    windows_subsystem = "windows"
-)]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+// Outside Windows only the tests use the review engine.
+#![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
-#[cfg(all(windows, feature = "windows-desktop"))]
+#[cfg(windows)]
 mod desktop;
+#[cfg(test)]
+mod fixture;
 mod import;
 mod model;
 mod output;
 mod review;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use model::{Cadence, Category, Period, PostingReference, ResultRow};
+use model::{Category, PostingReference, ResultRow};
 use output::Report;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,7 +28,8 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_FILE: usize = 24 * 1024 * 1024;
+const MAX_FILE_MIB: usize = 64;
+const MAX_FILE: usize = MAX_FILE_MIB * 1024 * 1024;
 const MAX_SESSIONS: usize = 6;
 
 #[derive(Clone, Default)]
@@ -217,69 +218,38 @@ fn show_report(id: &str, report: &Report) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(info)).into_response()
 }
 
-struct Upload {
-    files: [Vec<u8>; 2],
-    period: Option<Period>,
-}
-
-async fn read_upload(mut form: Multipart) -> Result<Upload> {
+async fn read_upload(mut form: Multipart) -> Result<[Vec<u8>; 2]> {
     let mut files = Vec::new();
-    let mut period = None;
-    let mut cadence = None;
     while let Some(field) = form
         .next_field()
         .await
         .context("업로드를 읽을 수 없습니다.")?
     {
-        match field.name().unwrap_or_default() {
-            "files" | "ledger" | "openings" => {
-                ensure!(files.len() < 2, "엑셀 파일 두 개를 넣으세요.");
-                let bytes = field
-                    .bytes()
-                    .await
-                    .context("엑셀 파일을 읽을 수 없습니다.")?;
-                ensure!(
-                    !bytes.is_empty() && bytes.len() <= MAX_FILE,
-                    "엑셀 파일은 하나당 24MB 이하여야 합니다."
-                );
-                files.push(bytes.to_vec());
-            }
-            "period" => {
-                let value = field.text().await?;
-                ensure!(value.len() <= 10, "마감월을 확인하세요.");
-                period = Some(value);
-            }
-            "cadence" => {
-                let value = field.text().await?;
-                cadence = Some(match value.as_str() {
-                    "monthly" => Cadence::Monthly,
-                    "quarterly" => Cadence::Quarterly,
-                    "half_yearly" => Cadence::HalfYearly,
-                    "annually" => Cadence::Annually,
-                    _ => bail!("확인 주기를 선택하세요."),
-                });
-            }
-            _ => {}
+        if field.name() != Some("files") {
+            continue;
         }
+        ensure!(files.len() < 2, "엑셀 파일 두 개를 넣으세요.");
+        let bytes = field
+            .bytes()
+            .await
+            .context("엑셀 파일을 읽을 수 없습니다.")?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_FILE,
+            "엑셀 파일은 하나당 {MAX_FILE_MIB}MB 이하여야 합니다."
+        );
+        files.push(bytes.to_vec());
     }
-    Ok(Upload {
-        files: files
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("거래처별 초기이월과 계정별 원장을 넣으세요."))?,
-        period: period
-            .map(|value| Period::parse(&value, cadence.unwrap_or(Cadence::Monthly)))
-            .transpose()?,
-    })
+    files
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("거래처별 초기이월과 계정별 원장을 넣으세요."))
 }
 
 async fn analyze(State(app): State<App>, form: Multipart) -> Api<Response> {
-    let upload = read_upload(form).await.map_err(ApiError::bad)?;
-    let report = tokio::task::spawn_blocking(move || {
-        import::parse(upload.files, upload.period).map(Report::from)
-    })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(|e| ApiError::bad(format_args!("{e:#}")))?;
+    let files = read_upload(form).await.map_err(ApiError::bad)?;
+    let report = tokio::task::spawn_blocking(move || import::parse(files).map(Report::from))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad(format_args!("{e:#}")))?;
     let id = Uuid::new_v4().simple().to_string();
     let response = show_report(&id, &report);
     let mut sessions = app.0.lock().map_err(ApiError::internal)?;
@@ -328,36 +298,6 @@ fn selected<'a>(report: &'a Report, selection: &Selection) -> Api<Vec<&'a Result
         ));
     }
     Ok(found)
-}
-
-fn encoded_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() * 3);
-    use std::fmt::Write as _;
-    for b in name.as_bytes().iter().copied() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn download(bytes: Vec<u8>, name: &str) -> Api<Response> {
-    let disposition = HeaderValue::from_str(&format!(
-        "attachment; filename=\"vendor-ledgers.xlsx\"; filename*=UTF-8''{}",
-        encoded_filename(name)
-    ))
-    .map_err(ApiError::internal)?;
-    Response::builder()
-        .header(
-            header::CONTENT_TYPE,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_DISPOSITION, disposition)
-        .body(Body::from(bytes))
-        .map_err(ApiError::internal)
 }
 
 fn audit_xlsx(report: &Report, group: &str) -> Api<(Vec<u8>, String)> {
@@ -410,29 +350,6 @@ fn print_page(report: &Report, selection: &Selection) -> Api<String> {
     Ok(output::print_html(report, &chosen))
 }
 
-async fn audit_workbook(
-    State(app): State<App>,
-    Path((id, group)): Path<(String, String)>,
-) -> Api<Response> {
-    let report = find_report(&app, &id)?;
-    let (bytes, name) = tokio::task::spawn_blocking(move || audit_xlsx(&report, &group))
-        .await
-        .map_err(ApiError::internal)??;
-    download(bytes, &name)
-}
-
-async fn ledger_workbook(
-    State(app): State<App>,
-    Path(id): Path<String>,
-    Json(selection): Json<Selection>,
-) -> Api<Response> {
-    let report = find_report(&app, &id)?;
-    let (bytes, name) = tokio::task::spawn_blocking(move || ledger_xlsx(&report, &selection))
-        .await
-        .map_err(ApiError::internal)??;
-    download(bytes, &name)
-}
-
 #[derive(Serialize)]
 struct LedgerDetail<'a> {
     key: String,
@@ -461,21 +378,11 @@ async fn ledger_detail(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(details)).into_response())
 }
 
-async fn print_ledgers(
-    State(app): State<App>,
-    Path(id): Path<String>,
-    Json(selection): Json<Selection>,
-) -> Api<Response> {
-    let report = find_report(&app, &id)?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Html(print_page(&report, &selection)?),
+async fn index() -> Html<String> {
+    Html(
+        include_str!("../web/index.html")
+            .replace("__LEDGER_MAX_FILE_BYTES__", &MAX_FILE.to_string()),
     )
-        .into_response())
-}
-
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../web/index.html"))
 }
 
 async fn styles() -> impl IntoResponse {
@@ -492,28 +399,8 @@ async fn script() -> impl IntoResponse {
     )
 }
 
-#[cfg(not(all(windows, feature = "windows-desktop")))]
-fn open_browser(url: &str) -> std::io::Result<()> {
-    use std::process::Command;
-
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = Command::new("rundll32.exe");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let mut command = Command::new("xdg-open");
-
-    let mut child = command.arg(url).spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
+/// Requests from the app window. The desktop shell answers them in process;
+/// saving and printing go through the window's native dialogs instead.
 fn router(app: App) -> Router {
     Router::new()
         .route("/", get(index))
@@ -523,50 +410,278 @@ fn router(app: App) -> Router {
             "/api/review",
             post(analyze).layer(DefaultBodyLimit::max(2 * MAX_FILE + 64 * 1024)),
         )
-        .route("/api/review/{id}/workbook/{group}", get(audit_workbook))
-        .route("/api/review/{id}/ledgers", post(ledger_workbook))
-        .route("/api/review/{id}/print", post(print_ledgers))
         .route("/api/review/{id}/detail", post(ledger_detail))
         .with_state(app)
 }
 
-#[cfg(not(all(windows, feature = "windows-desktop")))]
-#[tokio::main]
-async fn main() -> Result<()> {
-    use std::net::SocketAddr;
-    let launch = std::env::args_os().skip(1).any(|arg| arg == "--open");
-    let default_addr = if launch {
-        "127.0.0.1:0"
-    } else {
-        "127.0.0.1:3000"
-    };
-    let addr: SocketAddr = std::env::var("LEDGER_BIND")
-        .unwrap_or_else(|_| default_addr.into())
-        .parse()
-        .context("LEDGER_BIND 주소 형식이 올바르지 않습니다.")?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("{addr} 주소에서 앱을 시작할 수 없습니다."))?;
-    let mut browser_addr = listener.local_addr()?;
-    if browser_addr.ip().is_unspecified() {
-        browser_addr.set_ip(if browser_addr.is_ipv4() {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        } else {
-            std::net::Ipv6Addr::LOCALHOST.into()
-        });
-    }
-    let url = format!("http://{browser_addr}");
-    println!("거래처 원장 대조 앱 · {url}");
-    if launch && let Err(err) = open_browser(&url) {
-        eprintln!("브라우저를 열 수 없습니다. {url} 주소에 접속하세요. ({err})");
-    }
-    axum::serve(listener, router(App::default())).await?;
-    Ok(())
-}
-
-#[cfg(all(windows, feature = "windows-desktop"))]
+#[cfg(windows)]
 fn main() {
     if let Err(error) = desktop::run() {
         desktop::show_error(&format!("{error:#}"));
+    }
+}
+
+/// The app is Windows-only; other platforms build it only to run the tests.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("거래처 원장 대조는 Windows 전용 앱입니다.");
+    std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{self, OPENING, RECENT, TRUNCATED};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    const BOUNDARY: &str = "ledger-test-boundary";
+
+    fn upload(files: &[&[u8]]) -> Request<Body> {
+        let mut body = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            body.extend(
+                format!(
+                    "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"files\"; \
+                     filename=\"{i}.xlsx\"\r\n\r\n"
+                )
+                .bytes(),
+            );
+            body.extend(*file);
+            body.extend(b"\r\n");
+        }
+        body.extend(format!("--{BOUNDARY}--\r\n").bytes());
+        // The app window addresses requests to its own scheme, not an HTTP host.
+        Request::post("ledger://localhost/api/review")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn detail(id: &str, keys: &[&str]) -> Request<Body> {
+        Request::post(format!("ledger://localhost/api/review/{id}/detail"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "keys": keys }).to_string()))
+            .unwrap()
+    }
+
+    fn selection(keys: &[&str]) -> Selection {
+        Selection {
+            keys: keys.iter().map(|key| key.to_string()).collect(),
+        }
+    }
+
+    async fn send(app: &App, request: Request<Body>) -> (StatusCode, Value) {
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn analyzed(app: &App) -> Value {
+        let [ledger, openings] = fixture::books("검증 거래처").unwrap();
+        let (status, report) = send(app, upload(&[&openings, &ledger])).await;
+        assert_eq!(status, StatusCode::OK);
+        report
+    }
+
+    async fn session(app: &App) -> (String, Arc<Report>) {
+        let id = analyzed(app).await["id"].as_str().unwrap().to_owned();
+        let report = find_report(app, &id).unwrap();
+        (id, report)
+    }
+
+    async fn error(app: &App, request: Request<Body>) -> (StatusCode, String) {
+        let (status, body) = send(app, request).await;
+        (status, body["message"].as_str().unwrap().to_owned())
+    }
+
+    fn rejected<T>(result: Api<T>) -> (StatusCode, String) {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(ApiError(status, message)) => (status, message),
+        }
+    }
+
+    #[tokio::test]
+    async fn review_lists_balances_unassigned_postings_and_truncations() {
+        let app = App::default();
+        let report = analyzed(&app).await;
+        assert_eq!(report["company"], "출력검증");
+        assert_eq!(report["start"], "2026-01-01");
+        assert_eq!(report["end"], "2026-11-30");
+        let rows: Vec<_> = report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["key"].as_str().unwrap(),
+                    row["category"].as_u64().unwrap(),
+                    row["balance"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [(RECENT, 1, 1000), (OPENING, 3, 5000), (TRUNCATED, 4, 200)]
+        );
+        let truncation = &report["rows"][2]["truncations"][0];
+        assert_eq!(truncation["difference"], 200);
+        assert_eq!(truncation["charges"][0]["row"], 11);
+        assert_eq!(truncation["payment"]["row"], 12);
+        assert_eq!(report["unassigned"][0]["credit"], 100);
+        assert_eq!(report["unassigned"][0]["row"], 10);
+        assert_eq!(report["balances"][0]["amount"], 5000);
+        assert_eq!(report["balances"][1]["amount"], 1100);
+    }
+
+    #[tokio::test]
+    async fn vendor_detail_lists_ledger_lines() {
+        let app = App::default();
+        let (id, _) = session(&app).await;
+        let (status, detail) = send(&app, detail(&id, &[RECENT])).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail[0]["account"], "공사미수금");
+        let kinds: Vec<_> = detail[0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["transaction", "month", "cumulative"]);
+        assert_eq!(detail[0]["lines"][0]["balance"], 1000);
+    }
+
+    #[tokio::test]
+    async fn save_and_print_use_the_selected_ledgers() {
+        let app = App::default();
+        let (_, report) = session(&app).await;
+
+        let (bytes, name) = ledger_xlsx(&report, &selection(&[RECENT])).unwrap();
+        assert!(bytes.starts_with(b"PK"));
+        assert_eq!(name, "000789_검증 거래처_거래처원장_2026-11.xlsx");
+        let (_, name) = ledger_xlsx(&report, &selection(&[RECENT, OPENING])).unwrap();
+        assert_eq!(name, "선택_거래처원장_2026-11.xlsx");
+
+        let (bytes, name) = audit_xlsx(&report, "typed").unwrap();
+        assert!(bytes.starts_with(b"PK"));
+        assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
+        let (_, name) = audit_xlsx(&report, "anomaly").unwrap();
+        assert_eq!(name, "이상거래 거래처원장_2026-11.xlsx");
+
+        let html = print_page(&report, &selection(&[RECENT])).unwrap();
+        assert!(html.contains("[000789] 검증 거래처"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scripts/large-fixture.py output"]
+    async fn large_upload_and_audit_workbook() -> anyhow::Result<()> {
+        let app = App::default();
+        let [ledger, opening] = fixture::large_books()?;
+        let (status, report) = send(&app, upload(&[&ledger, &opening])).await;
+        drop(ledger);
+        drop(opening);
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["zero"], 1000);
+        assert_eq!(report["rows"][0]["balance"], fixture::LARGE_BALANCE);
+        let report = find_report(&app, report["id"].as_str().unwrap()).unwrap();
+        let (bytes, name) = audit_xlsx(&report, "typed").unwrap();
+        assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
+        fixture::check_large_export(bytes)
+    }
+
+    #[tokio::test]
+    async fn file_names_drop_characters_windows_forbids() {
+        let app = App::default();
+        let [ledger, openings] = fixture::books("A/B:C*?").unwrap();
+        let (status, body) = send(&app, upload(&[&ledger, &openings])).await;
+        assert_eq!(status, StatusCode::OK);
+        let report = find_report(&app, body["id"].as_str().unwrap()).unwrap();
+        let (_, name) = ledger_xlsx(&report, &selection(&[RECENT])).unwrap();
+        assert_eq!(name, "000789_A_B_C___거래처원장_2026-11.xlsx");
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_uploads_and_selections() {
+        let app = App::default();
+        let bad = StatusCode::BAD_REQUEST;
+        let [ledger, openings] = fixture::books("검증 거래처").unwrap();
+        assert_eq!(
+            error(&app, upload(&[&ledger])).await,
+            (bad, "거래처별 초기이월과 계정별 원장을 넣으세요.".into())
+        );
+        assert_eq!(
+            error(&app, upload(&[&ledger, &openings, &ledger])).await,
+            (bad, "엑셀 파일 두 개를 넣으세요.".into())
+        );
+        assert_eq!(
+            error(&app, upload(&[&ledger, &ledger])).await,
+            (
+                bad,
+                "거래처별 초기이월과 계정별 원장을 하나씩 넣으세요.".into()
+            )
+        );
+
+        let (id, report) = session(&app).await;
+        assert_eq!(
+            error(&app, detail(&id, &[RECENT, TRUNCATED])).await,
+            (bad, "한 거래처의 원장을 선택하세요.".into())
+        );
+        assert_eq!(
+            error(&app, detail("unknown", &[RECENT])).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            rejected(ledger_xlsx(&report, &selection(&[]))),
+            (bad, "출력할 거래처원장을 선택하세요.".into())
+        );
+        assert_eq!(
+            rejected(print_page(&report, &selection(&["112:999999"]))),
+            (
+                bad,
+                "선택한 거래처원장을 현재 검토에서 찾을 수 없습니다.".into()
+            )
+        );
+        assert_eq!(
+            rejected(audit_xlsx(&report, "other")),
+            (bad, "결과 엑셀 유형을 확인하세요.".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_only_the_most_recent_sessions() {
+        let app = App::default();
+        let mut ids = Vec::new();
+        for _ in 0..=MAX_SESSIONS {
+            ids.push(analyzed(&app).await["id"].as_str().unwrap().to_owned());
+        }
+        assert!(find_report(&app, &ids[0]).is_err());
+        assert!(find_report(&app, &ids[1]).is_ok());
+        assert!(find_report(&app, &ids[MAX_SESSIONS]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn serves_the_interface() {
+        for (path, kind) in [
+            ("/", "text/html"),
+            ("/app.css", "text/css"),
+            ("/app.js", "text/javascript"),
+        ] {
+            let request = Request::get(format!("ledger://localhost{path}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = router(App::default()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+            assert!(content_type.starts_with(kind), "{path}: {content_type}");
+        }
     }
 }

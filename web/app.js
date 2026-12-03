@@ -3,6 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const categories = ['마감월 발생분', '두 달 뒤 정산', '기초이월 그대로', '이상거래'];
 const formatMoney = new Intl.NumberFormat('ko-KR');
+const maxFileBytes = Number(document.querySelector('meta[name="ledger-max-file-bytes"]').content);
 const state = { report: null, view: 'typed', visible: [], selected: new Set(), vendorRows: [] };
 let notificationTimer;
 let files = [];
@@ -49,7 +50,12 @@ function renderFiles() {
 function takeFiles(incoming) {
   if (!incoming.length || analyzing || $('vendor-dialog').open) return;
   if (incoming.some((file) => !/\.xls[xm]?$/i.test(file.name))) {
-    showError('엑셀 파일(.xls, .xlsx)을 넣으세요.');
+    showError('엑셀 파일(.xls, .xlsx, .xlsm)을 넣으세요.');
+    return;
+  }
+  const oversized = incoming.find((file) => file.size > maxFileBytes);
+  if (oversized) {
+    showError(`${oversized.name}의 용량이 파일당 ${maxFileBytes / 1048576}MB를 초과합니다.`);
     return;
   }
   const wasShowingResults = state.report !== null;
@@ -104,7 +110,7 @@ $('change-files').addEventListener('click', () => {
 });
 
 function setDesktopScreen(screen) {
-  if (window.ledgerDesktop) window.ipc.postMessage(screen);
+  window.ipc.postMessage(screen);
 }
 
 async function checkedFetch(url, options) {
@@ -135,7 +141,8 @@ $('review-form').addEventListener('submit', async (event) => {
   showError();
   try {
     const form = new FormData();
-    for (const file of files) form.append('files', file, file.name);
+    // Send in-memory copies so the window always receives the file contents in the request body.
+    for (const file of files) form.append('files', new Blob([await file.arrayBuffer()]), file.name);
     state.report = await (await checkedFetch('/api/review', { method: 'POST', body: form })).json();
     state.view = state.report.rows.some((row) => row.category !== 4) ? 'typed'
       : state.report.unassigned.length && !state.report.rows.length ? 'unassigned' : 'anomaly';
@@ -399,60 +406,16 @@ function desktopCommand(command, fields) {
   });
 }
 
-async function saveInDesktop(command, fields) {
+async function save(command, fields) {
   if (await desktopCommand(command, fields)) notice('엑셀 파일을 저장했습니다.');
 }
 
-async function saveWorkbook(url, options) {
-  const response = await checkedFetch(url, options);
-  const header = response.headers.get('Content-Disposition') || '';
-  const name = header.match(/filename\*=UTF-8''([^;]+)/)?.[1];
-  const blob = URL.createObjectURL(await response.blob());
-  const link = node('a');
-  link.href = blob;
-  link.download = name ? decodeURIComponent(name) : '거래처원장.xlsx';
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(blob), 15000);
-}
-
 async function printLedgers(keys) {
-  if (!keys.length) return;
-  if (window.ledgerDesktop) {
-    await desktopCommand('print', { keys });
-    return;
-  }
-  const popup = window.open('', '_blank');
-  if (!popup) throw new Error('인쇄 창을 열 수 없습니다. 브라우저에서 팝업을 허용하세요.');
-  popup.document.title = '거래처원장 인쇄';
-  popup.document.body.textContent = '인쇄 준비 중…';
-  try {
-    const response = await checkedFetch(`/api/review/${state.report.id}/print`, selectionOptions(keys));
-    const html = await response.text();
-    if (popup.closed) return;
-    popup.document.open();
-    popup.document.write(html);
-    popup.document.close();
-    popup.document.getElementById('print-button').addEventListener('click', () => popup.print());
-    await popup.document.fonts.ready;
-    if (!popup.closed) {
-      popup.focus();
-      popup.print();
-    }
-  } catch (error) {
-    popup.close();
-    throw error;
-  }
+  if (keys.length) await desktopCommand('print', { keys });
 }
 
 for (const button of document.querySelectorAll('[data-audit]')) {
-  button.addEventListener('click', withBusy(button, () => {
-    const group = button.dataset.audit;
-    return window.ledgerDesktop
-      ? saveInDesktop('save_audit', { group })
-      : saveWorkbook(`/api/review/${state.report.id}/workbook/${group}`);
-  }));
+  button.addEventListener('click', withBusy(button, () => save('save_audit', { group: button.dataset.audit })));
 }
 
 function act(buttonId, action) {
@@ -463,9 +426,7 @@ function act(buttonId, action) {
     finally { delete button.dataset.busy; }
   }));
 }
-const saveChosen = (keys) => window.ledgerDesktop
-  ? saveInDesktop('save_ledgers', { keys })
-  : saveWorkbook(`/api/review/${state.report.id}/ledgers`, selectionOptions(keys));
+const saveChosen = (keys) => save('save_ledgers', { keys });
 act('batch-print', () => printLedgers(chosenKeys()));
 act('batch-excel', () => saveChosen(chosenKeys()));
 act('vendor-print', () => printLedgers(state.vendorRows.map((row) => row.key)));

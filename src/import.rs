@@ -723,10 +723,10 @@ fn infer_period(ledger: &RawBook, openings: &RawBook) -> Result<Period> {
             .or(declared_end)
             .context("계정별 원장에서 마감월을 읽을 수 없습니다.")?
     };
-    Period::parse(&basis.format("%Y-%m").to_string(), Cadence::Monthly)
+    Period::through_month_of(basis)
 }
 
-pub fn parse(files: [Vec<u8>; 2], period: Option<Period>) -> Result<Input> {
+pub fn parse(files: [Vec<u8>; 2]) -> Result<Input> {
     let [first, second] = files;
     let first = raw_book(first, "첫 번째")?;
     let second = raw_book(second, "두 번째")?;
@@ -735,11 +735,7 @@ pub fn parse(files: [Vec<u8>; 2], period: Option<Period>) -> Result<Input> {
         (Some(FileRole::Openings), Some(FileRole::Ledger)) => (second, first),
         _ => bail!("거래처별 초기이월과 계정별 원장을 하나씩 넣으세요."),
     };
-    let inferred = period.is_none();
-    let period = match period {
-        Some(period) => period,
-        None => infer_period(&ledger, &openings)?,
-    };
+    let period = infer_period(&ledger, &openings)?;
     let company_name = company(&ledger)
         .or_else(|| company(&openings))
         .context("회사명을 찾을 수 없습니다.")?;
@@ -777,14 +773,6 @@ pub fn parse(files: [Vec<u8>; 2], period: Option<Period>) -> Result<Input> {
         None => coverage
             .push("원장 조회기간 표시를 찾을 수 없어 마감 자료 범위를 확인해야 합니다.".into()),
         _ => {}
-    }
-    if !inferred && reading.latest.is_none_or(|latest| latest < period.end) {
-        let date = reading
-            .latest
-            .map_or_else(|| "없음".into(), |d| d.to_string());
-        coverage.push(format!(
-            "원장 마지막 거래일은 {date}입니다. 선택한 기준일까지 자료가 확정됐는지 확인하세요."
-        ));
     }
     if reading.ignored_after > 0 {
         coverage.push(format!(
@@ -850,7 +838,7 @@ mod tests {
         sheet.write_row(2, 0, ["000001", "이월 거래처", "98700", "기타보증금"])?;
         sheet.write_number(2, 4, 50)?;
 
-        let input = parse([ledger.save_to_buffer()?, openings.save_to_buffer()?], None)?;
+        let input = parse([ledger.save_to_buffer()?, openings.save_to_buffer()?])?;
         let accounts: Vec<_> = input
             .account_balances
             .iter()
@@ -911,27 +899,21 @@ mod tests {
         sheet.write_number(2, 4, 50)?;
         let ledger_bytes = ledger.save_to_buffer()?;
         let opening_bytes = openings.save_to_buffer()?;
-        let automatic = parse([opening_bytes.clone(), ledger_bytes.clone()], None)?;
+        let automatic = parse([opening_bytes.clone(), ledger_bytes])?;
         assert_eq!(automatic.period.end.to_string(), "2026-07-31");
         assert_eq!(*automatic.account_balances.values().next().unwrap(), 0);
-        let report = parse(
-            [ledger_bytes, opening_bytes.clone()],
-            Some(Period::parse("2026-06", Cadence::HalfYearly)?),
-        )?;
-        assert_eq!(*report.account_balances.values().next().unwrap(), 140);
-        assert_eq!(report.vendors.len(), 1);
-        assert_eq!(report.vendors[0].transactions.len(), 1);
+        let sheet = ledger.worksheet_from_index(0)?;
+        sheet.write_string(0, 0, "2026.01.01 ~ 2026.06.30")?;
+        let half = parse([ledger.save_to_buffer()?, opening_bytes])?;
+        assert_eq!(half.period.end.to_string(), "2026-06-30");
+        assert_eq!(*half.account_balances.values().next().unwrap(), 140);
+        assert_eq!(half.vendors.len(), 1);
+        assert_eq!(half.vendors[0].transactions.len(), 1);
         assert!(
-            report
-                .coverage
+            half.coverage
                 .iter()
                 .any(|message| message.contains("이후 거래 1건"))
         );
-        let sheet = ledger.worksheet_from_index(0)?;
-        sheet.write_string(0, 0, "2026.01.01 ~ 2026.06.30")?;
-        let quarterly = parse([ledger.save_to_buffer()?, opening_bytes], None)?;
-        assert_eq!(quarterly.period.end.to_string(), "2026-06-30");
-        assert_eq!(*quarterly.account_balances.values().next().unwrap(), 140);
         Ok(())
     }
 }
