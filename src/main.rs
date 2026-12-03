@@ -10,7 +10,7 @@ mod model;
 mod output;
 mod review;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     body::Body,
@@ -19,7 +19,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use model::{Cadence, Category, Period, PostingReference, ResultRow};
+use model::{Category, PostingReference, ResultRow};
 use output::Report;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -217,69 +217,38 @@ fn show_report(id: &str, report: &Report) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(info)).into_response()
 }
 
-struct Upload {
-    files: [Vec<u8>; 2],
-    period: Option<Period>,
-}
-
-async fn read_upload(mut form: Multipart) -> Result<Upload> {
+async fn read_upload(mut form: Multipart) -> Result<[Vec<u8>; 2]> {
     let mut files = Vec::new();
-    let mut period = None;
-    let mut cadence = None;
     while let Some(field) = form
         .next_field()
         .await
         .context("업로드를 읽을 수 없습니다.")?
     {
-        match field.name().unwrap_or_default() {
-            "files" | "ledger" | "openings" => {
-                ensure!(files.len() < 2, "엑셀 파일 두 개를 넣으세요.");
-                let bytes = field
-                    .bytes()
-                    .await
-                    .context("엑셀 파일을 읽을 수 없습니다.")?;
-                ensure!(
-                    !bytes.is_empty() && bytes.len() <= MAX_FILE,
-                    "엑셀 파일은 하나당 24MB 이하여야 합니다."
-                );
-                files.push(bytes.to_vec());
-            }
-            "period" => {
-                let value = field.text().await?;
-                ensure!(value.len() <= 10, "마감월을 확인하세요.");
-                period = Some(value);
-            }
-            "cadence" => {
-                let value = field.text().await?;
-                cadence = Some(match value.as_str() {
-                    "monthly" => Cadence::Monthly,
-                    "quarterly" => Cadence::Quarterly,
-                    "half_yearly" => Cadence::HalfYearly,
-                    "annually" => Cadence::Annually,
-                    _ => bail!("확인 주기를 선택하세요."),
-                });
-            }
-            _ => {}
+        if field.name() != Some("files") {
+            continue;
         }
+        ensure!(files.len() < 2, "엑셀 파일 두 개를 넣으세요.");
+        let bytes = field
+            .bytes()
+            .await
+            .context("엑셀 파일을 읽을 수 없습니다.")?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_FILE,
+            "엑셀 파일은 하나당 24MB 이하여야 합니다."
+        );
+        files.push(bytes.to_vec());
     }
-    Ok(Upload {
-        files: files
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("거래처별 초기이월과 계정별 원장을 넣으세요."))?,
-        period: period
-            .map(|value| Period::parse(&value, cadence.unwrap_or(Cadence::Monthly)))
-            .transpose()?,
-    })
+    files
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("거래처별 초기이월과 계정별 원장을 넣으세요."))
 }
 
 async fn analyze(State(app): State<App>, form: Multipart) -> Api<Response> {
-    let upload = read_upload(form).await.map_err(ApiError::bad)?;
-    let report = tokio::task::spawn_blocking(move || {
-        import::parse(upload.files, upload.period).map(Report::from)
-    })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(|e| ApiError::bad(format_args!("{e:#}")))?;
+    let files = read_upload(form).await.map_err(ApiError::bad)?;
+    let report = tokio::task::spawn_blocking(move || import::parse(files).map(Report::from))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad(format_args!("{e:#}")))?;
     let id = Uuid::new_v4().simple().to_string();
     let response = show_report(&id, &report);
     let mut sessions = app.0.lock().map_err(ApiError::internal)?;

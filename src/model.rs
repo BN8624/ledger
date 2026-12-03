@@ -1,7 +1,6 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use calamine::Data;
 use chrono::{Datelike, NaiveDate};
-use serde::Deserialize;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,50 +63,25 @@ impl Account {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Cadence {
-    Monthly,
-    Quarterly,
-    HalfYearly,
-    Annually,
-}
-
-impl Cadence {
-    pub fn accepts(self, month: u32) -> bool {
-        let step = match self {
-            Self::Monthly => 1,
-            Self::Quarterly => 3,
-            Self::HalfYearly => 6,
-            Self::Annually => 12,
-        };
-        month.is_multiple_of(step)
-    }
-}
-
 pub struct Period {
     pub start: NaiveDate,
     pub end: NaiveDate,
 }
 
 impl Period {
-    pub fn parse(value: &str, cadence: Cadence) -> Result<Self> {
-        let date = NaiveDate::parse_from_str(&format!("{value}-01"), "%Y-%m-%d")
-            .map_err(|_| anyhow::anyhow!("마감월을 선택하세요."))?;
+    /// From January 1 through the last day of the month that contains `day`.
+    pub fn through_month_of(day: NaiveDate) -> Result<Self> {
         ensure!(
-            (1900..9999).contains(&date.year()),
+            (1900..9999).contains(&day.year()),
             "검토 연도를 확인하세요."
         );
-        ensure!(
-            cadence.accepts(date.month()),
-            "확인 주기에 해당하는 마감월을 선택하세요."
-        );
+        let first = day.with_day(1).context("마감월을 확인하세요.")?;
         Ok(Self {
-            start: NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap(),
-            end: date
+            start: NaiveDate::from_ymd_opt(day.year(), 1, 1).context("검토 연도를 확인하세요.")?,
+            end: first
                 .checked_add_months(chrono::Months::new(1))
-                .and_then(|day| day.pred_opt())
-                .unwrap(),
+                .and_then(|next| next.pred_opt())
+                .context("마감월을 확인하세요.")?,
         })
     }
 
