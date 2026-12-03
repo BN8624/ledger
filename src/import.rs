@@ -160,28 +160,32 @@ fn vendor_code(c: &Data) -> String {
     }
 }
 
+type OpeningColumns = (usize, usize, usize, usize, usize);
+
+fn opening_columns(row: &[Data]) -> Option<OpeningColumns> {
+    let labels: Vec<_> = row.iter().map(|c| compact(&cell_text(c))).collect();
+    let name = labels
+        .iter()
+        .position(|s| s == "거래처명" || s == "거래처")?;
+    let label = labels.iter().position(|s| s == "계정과목")?;
+    let amount = labels.iter().position(|s| s == "금액" || s == "이월금액")?;
+    let mut codes = labels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (s == "코드" || s.ends_with("코드")).then_some(i));
+    Some((codes.next()?, name, codes.next()?, label, amount))
+}
+
 fn opening_balance(book: &RawBook, magnitude: &mut u64) -> Result<Vendors> {
     let mut vendors: Vendors = BTreeMap::new();
     let mut found = false;
     for (sheet_index, sheet) in book.iter().enumerate() {
         let mut columns = None;
         for (index, row) in sheet.rows.iter().enumerate() {
-            let labels: Vec<_> = row.iter().map(|c| compact(&cell_text(c))).collect();
-            if let (Some(name), Some(account), Some(amount)) = (
-                labels.iter().position(|s| s == "거래처명" || s == "거래처"),
-                labels.iter().position(|s| s == "계정과목"),
-                labels.iter().position(|s| s == "금액" || s == "이월금액"),
-            ) {
-                let codes: Vec<_> = labels
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| (s == "코드" || s.ends_with("코드")).then_some(i))
-                    .collect();
-                if let (Some(&vendor), Some(&account_code)) = (codes.first(), codes.get(1)) {
-                    columns = Some((vendor, name, account_code, account, amount));
-                    found = true;
-                    continue;
-                }
+            if let Some(found_columns) = opening_columns(row) {
+                columns = Some(found_columns);
+                found = true;
+                continue;
             }
             let Some((code_col, name_col, account_col, label_col, amount_col)) = columns else {
                 continue;
@@ -462,9 +466,76 @@ fn read_ledger(
     })
 }
 
-pub fn parse(ledger: Vec<u8>, openings: Vec<u8>, period: Period) -> Result<Input> {
-    let ledger = raw_book(ledger, "계정별 원장")?;
-    let openings = raw_book(openings, "거래처별 초기이월")?;
+#[derive(Clone, Copy)]
+enum FileRole {
+    Ledger,
+    Openings,
+}
+
+fn file_role(book: &RawBook) -> Option<FileRole> {
+    let (mut ledger, mut openings) = (false, false);
+    for row in book.iter().flat_map(|sheet| &sheet.rows) {
+        ledger |= Columns::from_header(row).is_some();
+        openings |= opening_columns(row).is_some();
+    }
+    match (ledger, openings) {
+        (true, false) => Some(FileRole::Ledger),
+        (false, true) => Some(FileRole::Openings),
+        _ => None,
+    }
+}
+
+fn infer_period(ledger: &RawBook, openings: &RawBook) -> Result<Period> {
+    let declared = declared_period(ledger);
+    let year = opening_year(openings)
+        .or_else(|| declared.map(|(start, _)| start.year()))
+        .context("초기이월과 원장에서 검토 연도를 읽을 수 없습니다.")?;
+    let annual_end = NaiveDate::from_ymd_opt(year, 12, 31).context("검토 연도를 확인하세요.")?;
+
+    // A shorter report explicitly selects a cutoff, including months with no activity.
+    // A full-year report can be exported midyear, so its latest dated entry supplies the month.
+    let declared_end = declared
+        .map(|(_, end)| end)
+        .filter(|end| end.year() == year);
+    let exact_period = declared_end.filter(|&end| end < annual_end);
+    let basis = if let Some(end) = exact_period {
+        end
+    } else {
+        let mut latest = None;
+        for sheet in ledger {
+            let mut columns = None;
+            for row in &sheet.rows {
+                if let Some(header) = Columns::from_header(row) {
+                    columns = Some(header);
+                } else if let Some(cols) = columns
+                    && let Some(day) = date(&row[cols.date], year)
+                    && day.year() == year
+                {
+                    latest = latest.max(Some(day));
+                }
+            }
+        }
+        latest
+            .or(declared_end)
+            .context("계정별 원장에서 마감월을 읽을 수 없습니다.")?
+    };
+    Period::parse(&basis.format("%Y-%m").to_string(), Cadence::Monthly)
+}
+
+pub fn parse(files: [Vec<u8>; 2], period: Option<Period>) -> Result<Input> {
+    let [first, second] = files;
+    let first = raw_book(first, "첫 번째")?;
+    let second = raw_book(second, "두 번째")?;
+    let (ledger, openings) = match (file_role(&first), file_role(&second)) {
+        (Some(FileRole::Ledger), Some(FileRole::Openings)) => (first, second),
+        (Some(FileRole::Openings), Some(FileRole::Ledger)) => (second, first),
+        _ => bail!("거래처별 초기이월과 계정별 원장을 하나씩 넣으세요."),
+    };
+    let inferred = period.is_none();
+    let period = match period {
+        Some(period) => period,
+        None => infer_period(&ledger, &openings)?,
+    };
     let company_name = company(&ledger)
         .or_else(|| company(&openings))
         .context("회사명을 찾을 수 없습니다.")?;
@@ -521,7 +592,7 @@ pub fn parse(ledger: Vec<u8>, openings: Vec<u8>, period: Period) -> Result<Input
             .push("원장 조회기간 표시를 찾을 수 없어 마감 자료 범위를 확인해야 합니다.".into()),
         _ => {}
     }
-    if reading.latest.is_none_or(|latest| latest < period.end) {
+    if !inferred && reading.latest.is_none_or(|latest| latest < period.end) {
         let date = reading
             .latest
             .map_or_else(|| "없음".into(), |d| d.to_string());
@@ -589,10 +660,14 @@ mod tests {
         sheet.write_row(1, 0, ["코드", "거래처명", "코드", "계정과목", "금액"])?;
         sheet.write_row(2, 0, ["000012", "대조상대", "10800", "외상매출금"])?;
         sheet.write_number(2, 4, 50)?;
+        let ledger_bytes = ledger.save_to_buffer()?;
+        let opening_bytes = openings.save_to_buffer()?;
+        let automatic = parse([opening_bytes.clone(), ledger_bytes.clone()], None)?;
+        assert_eq!(automatic.period.end.to_string(), "2026-07-31");
+        assert_eq!(automatic.account_balances[&Account::Receivable], 0);
         let report = parse(
-            ledger.save_to_buffer()?,
-            openings.save_to_buffer()?,
-            Period::parse("2026-06", Cadence::HalfYearly)?,
+            [ledger_bytes, opening_bytes.clone()],
+            Some(Period::parse("2026-06", Cadence::HalfYearly)?),
         )?;
         assert_eq!(report.account_balances[&Account::Receivable], 140);
         assert_eq!(report.vendors.len(), 1);
@@ -603,6 +678,11 @@ mod tests {
                 .iter()
                 .any(|message| message.contains("이후 거래 1건"))
         );
+        let sheet = ledger.worksheet_from_index(0)?;
+        sheet.write_string(0, 0, "2026.01.01 ~ 2026.06.30")?;
+        let quarterly = parse([ledger.save_to_buffer()?, opening_bytes], None)?;
+        assert_eq!(quarterly.period.end.to_string(), "2026-06-30");
+        assert_eq!(quarterly.account_balances[&Account::Receivable], 140);
         Ok(())
     }
 }

@@ -2,10 +2,12 @@
 
 const $ = (id) => document.getElementById(id);
 const categories = ['마감월 발생분', '두 달 뒤 정산', '기초이월 그대로', '이상거래'];
-const steps = { monthly: 1, quarterly: 3, half_yearly: 6, annually: 12 };
 const formatMoney = new Intl.NumberFormat('ko-KR');
 const state = { report: null, view: 'typed', visible: [], selected: new Set(), vendorRows: [] };
 let notificationTimer;
+let files = [];
+let analyzing = false;
+let ledgerRequest;
 
 function notice(message) {
   const el = $('notification');
@@ -15,53 +17,88 @@ function notice(message) {
   notificationTimer = setTimeout(() => { el.hidden = true; }, 5700);
 }
 
-function setPeriod() {
-  const year = Number($('year').value);
-  const month = Number($('month').value);
-  if (year < 1900 || year > 9998 || !month) {
-    $('period-label').textContent = '검토 연도와 마감월을 선택하세요.';
+function showError(message = '') {
+  if (message && $('review-form').hidden) { notice(message); return; }
+  $('review-error').textContent = message;
+  $('review-error').hidden = !message;
+}
+
+function renderFiles() {
+  $('file-list').hidden = files.length === 0;
+  $('file-list').replaceChildren(...files.map((file, i) => {
+    const item = node('li');
+    const name = node('span', file.name);
+    name.title = file.name;
+    const remove = node('button', '×', 'file-remove');
+    remove.type = 'button';
+    remove.disabled = analyzing;
+    remove.setAttribute('aria-label', `${file.name} 제거`);
+    remove.addEventListener('click', () => {
+      files.splice(i, 1);
+      showError();
+      renderFiles();
+      $('files').focus();
+    });
+    item.append(name, remove);
+    return item;
+  }));
+  $('files').disabled = analyzing;
+  $('analyze-button').disabled = analyzing || files.length !== 2;
+}
+
+function takeFiles(incoming) {
+  if (!incoming.length || analyzing || $('vendor-dialog').open) return;
+  if (incoming.some((file) => !/\.xls[xm]?$/i.test(file.name))) {
+    showError('엑셀 파일(.xls, .xlsx)을 넣으세요.');
     return;
   }
-  const last = new Date(year, month, 0).getDate();
-  $('period-label').textContent = `누적 기간  ${year}.01.01 ~ ${year}.${String(month).padStart(2, '0')}.${last}`;
-}
-
-function updateMonths(wanted) {
-  const monthSelect = $('month');
-  const step = steps[$('cadence').value];
-  const current = Number(wanted || monthSelect.value || 12);
-  const month = Math.floor(current / step) * step || step;
-  monthSelect.replaceChildren(...Array.from({ length: 12 / step }, (_, index) => {
-    const value = (index + 1) * step;
-    return new Option(`${value}월 마감`, String(value), false, value === month);
-  }));
-  setPeriod();
-}
-
-const now = new Date();
-const latestClosedMonth = new Date(now.getFullYear(), now.getMonth(), 0);
-$('year').value = latestClosedMonth.getFullYear();
-updateMonths(latestClosedMonth.getMonth() + 1);
-$('cadence').addEventListener('change', () => {
-  const step = steps[$('cadence').value];
-  if (Number($('year').value) === latestClosedMonth.getFullYear() && latestClosedMonth.getMonth() + 1 < step) {
-    $('year').value = latestClosedMonth.getFullYear() - 1;
-    updateMonths(12);
-  } else {
-    updateMonths();
+  const next = incoming.length >= 2 || state.report ? incoming : [...files, ...incoming];
+  if (next.length > 2) {
+    showError('파일 두 개를 넣으세요. 바꿀 파일은 ×를 눌러 빼세요.');
+    return;
   }
-});
-$('year').addEventListener('input', setPeriod);
-$('month').addEventListener('change', setPeriod);
-
-for (const id of ['ledger', 'openings']) {
-  $(id).addEventListener('change', () => {
-    const name = $(id).files[0]?.name || '엑셀 파일 선택';
-    const caption = $(`${id}-file`);
-    caption.textContent = name;
-    caption.title = name;
-  });
+  if (next.length === 2 && next[0].name === next[1].name
+    && next[0].size === next[1].size && next[0].lastModified === next[1].lastModified) {
+    showError('같은 파일이 들어왔습니다. 두 종류의 원장을 하나씩 넣으세요.');
+    return;
+  }
+  files = next;
+  state.report = null;
+  $('results').hidden = true;
+  $('review-form').hidden = false;
+  showError();
+  renderFiles();
 }
+
+$('files').addEventListener('change', (event) => {
+  takeFiles([...event.target.files]);
+  event.target.value = '';
+});
+
+window.addEventListener('dragover', (event) => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  if (!analyzing) $('dropzone').classList.add('dragging');
+});
+window.addEventListener('dragleave', (event) => {
+  if (!event.relatedTarget) $('dropzone').classList.remove('dragging');
+});
+window.addEventListener('drop', (event) => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  $('dropzone').classList.remove('dragging');
+  takeFiles([...event.dataTransfer.files]);
+});
+
+$('change-files').addEventListener('click', () => {
+  files = [];
+  state.report = null;
+  $('results').hidden = true;
+  $('review-form').hidden = false;
+  showError();
+  renderFiles();
+  $('files').focus();
+});
 
 async function checkedFetch(url, options) {
   const response = await fetch(url, options);
@@ -83,28 +120,30 @@ function withBusy(button, action) {
 
 $('review-form').addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (analyzing || files.length !== 2) return;
   const button = $('analyze-button');
-  const caption = button.innerHTML;
-  button.disabled = true;
-  button.textContent = '원장 대조 중…';
-  $('review-error').hidden = true;
+  analyzing = true;
+  button.textContent = '대조 중…';
+  renderFiles();
+  showError();
   try {
-    const form = new FormData(event.currentTarget);
-    form.set('period', `${$('year').value}-${$('month').value.padStart(2, '0')}`);
+    const form = new FormData();
+    for (const file of files) form.append('files', file, file.name);
     state.report = await (await checkedFetch('/api/review', { method: 'POST', body: form })).json();
-    state.view = 'typed';
+    state.view = state.report.rows.some((row) => row.category !== 4) ? 'typed' : 'anomaly';
     $('search').value = '';
     $('account').value = '';
     $('category').value = '';
+    $('review-form').hidden = true;
     $('results').hidden = false;
     showResults();
-    $('results').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    window.scrollTo(0, 0);
   } catch (error) {
-    $('review-error').textContent = error.message;
-    $('review-error').hidden = false;
+    showError(error.message);
   } finally {
-    button.innerHTML = caption;
-    button.disabled = false;
+    analyzing = false;
+    button.textContent = '시작';
+    renderFiles();
   }
 });
 
@@ -117,16 +156,11 @@ function node(tag, text, classname) {
 
 function showResults() {
   const report = state.report;
-  $('review-meta').textContent = `${report.company} · ${report.start} ~ ${report.end} · 잔액 0원 제외 ${report.zero}건`;
+  $('review-meta').textContent = `${report.company} · ${report.end} 기준 · 잔액 0원 제외 ${report.zero}건`;
   $('coverage').replaceChildren(...report.coverage.map((line) => node('li', line)));
   $('coverage').hidden = !report.coverage.length;
   const counts = [0, 0, 0, 0];
   for (const row of report.rows) counts[row.category - 1]++;
-  $('metrics').replaceChildren(...categories.map((label, i) => {
-    const box = node('div', undefined, 'metric');
-    box.append(node('span', label), node('strong', String(counts[i])));
-    return box;
-  }));
   document.querySelector('[data-view="typed"] span').textContent = counts[0] + counts[1] + counts[2];
   document.querySelector('[data-view="anomaly"] span').textContent = counts[3];
   drawRows();
@@ -136,6 +170,9 @@ function drawRows() {
   if (!state.report) return;
   for (const tab of document.querySelectorAll('[data-view]')) {
     tab.setAttribute('aria-pressed', String(tab.dataset.view === state.view));
+  }
+  for (const button of document.querySelectorAll('[data-audit]')) {
+    button.hidden = button.dataset.audit !== state.view;
   }
   $('category-filter').hidden = state.view === 'anomaly';
   const search = $('search').value.trim().toLowerCase();
@@ -162,14 +199,13 @@ function drawRows() {
     const select = node('td');
     select.append(checkbox);
     const vendor = node('td');
-    vendor.append(node('strong', row.name), node('span', row.vendor_code, 'code'));
-    const action = node('button', '거래처 출력', 'row-action');
+    const action = node('button', row.name, 'row-action');
     action.type = 'button';
+    action.setAttribute('aria-label', `${row.name} 원장 열기`);
     action.addEventListener('click', () => showVendor(row));
-    const tdAction = node('td');
-    tdAction.append(action);
+    vendor.append(action, node('span', row.vendor_code, 'code'));
     tr.append(select, vendor, node('td', row.account), node('td', categories[row.category - 1]),
-      node('td', `${formatMoney.format(row.balance)}원`, 'money'), node('td', row.reason), tdAction);
+      node('td', `${formatMoney.format(row.balance)}원`, 'money'), node('td', row.reason));
     return tr;
   }));
   $('empty').hidden = state.visible.length !== 0;
@@ -209,17 +245,65 @@ function chosenKeys() {
   return state.selected.size ? [...state.selected] : state.visible.map((row) => row.key);
 }
 
-function showVendor(row) {
-  state.vendorRows = state.report.rows.filter((record) => record.vendor_code === row.vendor_code);
-  $('vendor-title').textContent = row.name;
-  $('vendor-code').textContent = `거래처 코드 ${row.vendor_code} · 전달할 원장 ${state.vendorRows.length}건`;
-  $('vendor-accounts').replaceChildren(...state.vendorRows.map((record) => {
-    const li = node('li');
-    li.append(node('span', record.account), node('strong', `${formatMoney.format(record.balance)}원`));
-    return li;
+function showLedger(ledger) {
+  for (const account of $('vendor-accounts').children) {
+    account.setAttribute('aria-pressed', String(account.dataset.key === ledger.key));
+  }
+  $('ledger-lines').replaceChildren(...ledger.lines.map((line) => {
+    const tr = node('tr', undefined, line.kind);
+    const label = line.kind === 'month' ? '월계' : line.kind === 'cumulative' ? '누계' : line.memo;
+    tr.append(
+      node('td', line.date?.slice(5) || ''),
+      node('td', label),
+      node('td', line.debit ? formatMoney.format(line.debit) : '', 'money'),
+      node('td', line.credit ? formatMoney.format(line.credit) : '', 'money'),
+      node('td', line.balance == null ? '' : formatMoney.format(line.balance), 'money'),
+    );
+    return tr;
   }));
-  $('vendor-dialog').showModal();
+  $('ledger-message').hidden = true;
+  $('ledger-table').hidden = false;
+  $('ledger-view').scrollTop = 0;
 }
+
+async function showVendor(row) {
+  const report = state.report;
+  state.vendorRows = report.rows.filter((record) => record.vendor_code === row.vendor_code);
+  $('vendor-title').textContent = row.name;
+  $('vendor-code').textContent = `${row.vendor_code} · ${report.start} ~ ${report.end}`;
+  $('vendor-accounts').replaceChildren();
+  $('ledger-table').hidden = true;
+  $('ledger-message').textContent = '원장 불러오는 중…';
+  $('ledger-message').hidden = false;
+  $('ledger-view').setAttribute('aria-busy', 'true');
+  $('vendor-dialog').showModal();
+
+  ledgerRequest?.abort();
+  const request = new AbortController();
+  ledgerRequest = request;
+  try {
+    const keys = state.vendorRows.map((record) => record.key);
+    const response = await checkedFetch(`/api/review/${report.id}/detail`, {
+      ...selectionOptions(keys), signal: request.signal,
+    });
+    const ledgers = await response.json();
+    if (request.signal.aborted) return;
+    $('vendor-accounts').replaceChildren(...ledgers.map((ledger) => {
+      const account = node('button', ledger.account, 'ledger-account');
+      account.type = 'button';
+      account.dataset.key = ledger.key;
+      account.addEventListener('click', () => showLedger(ledger));
+      return account;
+    }));
+    showLedger(ledgers.find((ledger) => ledger.key === row.key) || ledgers[0]);
+  } catch (error) {
+    if (!request.signal.aborted) $('ledger-message').textContent = error.message;
+  } finally {
+    if (ledgerRequest === request) $('ledger-view').setAttribute('aria-busy', 'false');
+  }
+}
+
+$('vendor-dialog').addEventListener('close', () => ledgerRequest?.abort());
 
 function selectionOptions(keys) {
   return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys }) };

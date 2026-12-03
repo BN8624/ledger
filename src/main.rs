@@ -143,14 +143,12 @@ fn show_report(id: &str, report: &Report) -> Response {
 }
 
 struct Upload {
-    ledger: Vec<u8>,
-    openings: Vec<u8>,
-    period: Period,
+    files: [Vec<u8>; 2],
+    period: Option<Period>,
 }
 
 async fn read_upload(mut form: Multipart) -> Result<Upload> {
-    let mut ledger = None;
-    let mut openings = None;
+    let mut files = Vec::new();
     let mut period = None;
     let mut cadence = None;
     while let Some(field) = form
@@ -159,8 +157,8 @@ async fn read_upload(mut form: Multipart) -> Result<Upload> {
         .context("업로드를 읽을 수 없습니다.")?
     {
         match field.name().unwrap_or_default() {
-            "ledger" | "openings" => {
-                let is_ledger = field.name() == Some("ledger");
+            "files" | "ledger" | "openings" => {
+                ensure!(files.len() < 2, "엑셀 파일 두 개를 넣으세요.");
                 let bytes = field
                     .bytes()
                     .await
@@ -169,15 +167,7 @@ async fn read_upload(mut form: Multipart) -> Result<Upload> {
                     !bytes.is_empty() && bytes.len() <= MAX_FILE,
                     "엑셀 파일은 하나당 24MB 이하여야 합니다."
                 );
-                let slot = if is_ledger {
-                    &mut ledger
-                } else {
-                    &mut openings
-                };
-                ensure!(
-                    slot.replace(bytes.to_vec()).is_none(),
-                    "같은 입력 파일을 두 번 지정했습니다."
-                );
+                files.push(bytes.to_vec());
             }
             "period" => {
                 let value = field.text().await?;
@@ -198,19 +188,19 @@ async fn read_upload(mut form: Multipart) -> Result<Upload> {
         }
     }
     Ok(Upload {
-        ledger: ledger.context("계정별 원장 파일을 선택하세요.")?,
-        openings: openings.context("거래처별 초기이월 파일을 선택하세요.")?,
-        period: Period::parse(
-            &period.context("마감월을 선택하세요.")?,
-            cadence.unwrap_or(Cadence::Monthly),
-        )?,
+        files: files
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("거래처별 초기이월과 계정별 원장을 넣으세요."))?,
+        period: period
+            .map(|value| Period::parse(&value, cadence.unwrap_or(Cadence::Monthly)))
+            .transpose()?,
     })
 }
 
 async fn analyze(State(app): State<App>, form: Multipart) -> Api<Response> {
     let upload = read_upload(form).await.map_err(ApiError::bad)?;
     let report = tokio::task::spawn_blocking(move || {
-        import::parse(upload.ledger, upload.openings, upload.period).map(Report::from)
+        import::parse(upload.files, upload.period).map(Report::from)
     })
     .await
     .map_err(ApiError::internal)?
@@ -368,6 +358,34 @@ async fn ledger_workbook(
     download(bytes, &name)
 }
 
+#[derive(Serialize)]
+struct LedgerDetail<'a> {
+    key: String,
+    account: &'static str,
+    lines: Vec<output::Line<'a>>,
+}
+
+async fn ledger_detail(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(selection): Json<Selection>,
+) -> Api<Response> {
+    let report = find_report(&app, &id)?;
+    let rows = selected(&report, &selection)?;
+    if rows.iter().any(|r| r.vendor.code != rows[0].vendor.code) {
+        return Err(ApiError::bad("한 거래처의 원장을 선택하세요."));
+    }
+    let details: Vec<_> = rows
+        .into_iter()
+        .map(|row| LedgerDetail {
+            key: row.vendor.key(),
+            account: row.vendor.account.name(),
+            lines: output::ledger_lines(&row.vendor),
+        })
+        .collect();
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(details)).into_response())
+}
+
 async fn print_ledgers(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -433,6 +451,7 @@ fn router(app: App) -> Router {
         .route("/api/review/{id}/workbook/{group}", get(audit_workbook))
         .route("/api/review/{id}/ledgers", post(ledger_workbook))
         .route("/api/review/{id}/print", post(print_ledgers))
+        .route("/api/review/{id}/detail", post(ledger_detail))
         .with_state(app)
 }
 

@@ -13,67 +13,28 @@
     <div class="wrap brand"><span class="brand-icon" aria-hidden="true"></span><strong>거래처 원장 대조</strong></div>
   </header>
   <main class="wrap">
-    <div class="intro">
-      <h1>거래처 잔액 검토</h1>
-      <p>마감일까지의 잔액을 대조하고, 거래처에 전달할 원장을 준비하세요.</p>
-    </div>
-    <div class="setup">
-      <section class="panel settings" aria-labelledby="settings-title">
-        <h2 id="settings-title">검토 설정</h2>
-        <form id="review-form">
-          <div class="fields">
-            <label>확인 주기
-              <select name="cadence" id="cadence">
-                <option value="monthly">월별</option><option value="quarterly">분기별</option>
-                <option value="half_yearly">반기별</option><option value="annually">연 1회</option>
-              </select>
-            </label>
-            <label>검토 연도
-              <input id="year" type="number" min="1900" max="9998" step="1" required>
-            </label>
-            <label>마감월
-              <select id="month" required></select>
-            </label>
-          </div>
-          <div id="period-label" class="period-label" aria-live="polite"></div>
-          <div class="uploads">
-            <label class="upload">
-              <span class="upload-icon" aria-hidden="true">↑</span>
-              <span><strong>계정별 원장</strong><span id="ledger-file" class="upload-name">엑셀 파일 선택</span></span>
-              <input id="ledger" name="ledger" type="file" accept=".xls,.xlsx,.xlsm" required>
-            </label>
-            <label class="upload">
-              <span class="upload-icon" aria-hidden="true">↑</span>
-              <span><strong>거래처별 초기이월</strong><span id="openings-file" class="upload-name">엑셀 파일 선택</span></span>
-              <input id="openings" name="openings" type="file" accept=".xls,.xlsx,.xlsm" required>
-            </label>
-          </div>
-          <div class="form-end"><span>.xls 및 .xlsx 지원</span><button id="analyze-button" class="primary" type="submit">잔액 대조하기 <span aria-hidden="true">→</span></button></div>
-          <p id="review-error" class="error" role="alert" hidden></p>
-        </form>
-      </section>
-      <section class="guide" aria-labelledby="guide-title">
-        <h2 id="guide-title">분류 기준</h2>
-        <p class="guide-caption">잔액이 0원인 거래처는 확인 대상에서 제외합니다.</p>
-        <dl>
-          <div><dt>마감월 발생분</dt><dd>마감월에 발생한 잔액만 남음</dd></div>
-          <div><dt>두 달 뒤 정산</dt><dd>최근 두 달 범위의 잔액과 반복 정산 이력</dd></div>
-          <div><dt>기초이월 그대로</dt><dd>연초 이월액이 전액 남음</dd></div>
-          <div><dt>이상거래</dt><dd>오래된 잔액, 정산 차이 등 추가 확인 대상</dd></div>
-        </dl>
-      </section>
-    </div>
+    <form id="review-form" class="panel start-panel" aria-label="엑셀 파일 넣기">
+      <label id="dropzone" class="dropzone">
+        <input id="files" type="file" accept=".xls,.xlsx,.xlsm" multiple aria-label="거래처별 초기이월과 계정별 원장 파일 선택">
+        <span class="drop-icon" aria-hidden="true">↑</span>
+        <strong>엑셀 파일 두 개를 여기에 놓으세요</strong>
+        <span>거래처별 초기이월 · 계정별 원장</span>
+      </label>
+      <ul id="file-list" class="file-list" hidden></ul>
+      <button id="analyze-button" class="primary start-button" type="submit" disabled>시작</button>
+      <p id="review-error" class="error" role="alert" hidden></p>
+    </form>
 
     <section id="results" aria-labelledby="results-title" hidden>
       <div class="result-heading">
         <div><h2 id="results-title">대조 결과</h2><p id="review-meta"></p></div>
         <div class="audit-actions">
           <button class="secondary" type="button" data-audit="typed">유형별 결과 엑셀</button>
-          <button class="secondary" type="button" data-audit="anomaly">이상거래 결과 엑셀</button>
+          <button class="secondary" type="button" data-audit="anomaly" hidden>이상거래 결과 엑셀</button>
+          <button class="secondary" type="button" id="change-files">파일 바꾸기</button>
         </div>
       </div>
       <ul id="coverage" class="coverage" hidden></ul>
-      <div class="metrics" id="metrics"></div>
       <div class="panel result-panel">
         <div class="tabs" role="group" aria-label="거래 구분">
           <button class="tab" type="button" data-view="typed" aria-pressed="true">유형별 거래 <span></span></button>
@@ -93,7 +54,7 @@
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th><input id="select-all" type="checkbox" aria-label="목록의 원장 전체 선택"></th><th>거래처</th><th>계정과목</th><th>잔액 유형</th><th class="money">마감 잔액</th><th>확인 사유</th><th><span class="sr">거래처 출력</span></th></tr></thead>
+            <thead><tr><th><input id="select-all" type="checkbox" aria-label="목록의 원장 전체 선택"></th><th>거래처</th><th>계정과목</th><th>잔액 유형</th><th class="money">마감 잔액</th><th>확인 사유</th></tr></thead>
             <tbody id="vendors"></tbody>
           </table>
         </div>
@@ -102,14 +63,23 @@
     </section>
   </main>
   <dialog id="vendor-dialog" aria-labelledby="vendor-title">
-    <form method="dialog"><button class="close" aria-label="닫기">×</button></form>
-    <h2 id="vendor-title"></h2>
-    <p id="vendor-code"></p>
-    <ul id="vendor-accounts"></ul>
-    <div class="dialog-actions">
+    <header class="ledger-head">
+      <form method="dialog"><button class="close" aria-label="닫기" autofocus>×</button></form>
+      <h2 id="vendor-title"></h2>
+      <p id="vendor-code"></p>
+      <div id="vendor-accounts" class="ledger-accounts" role="group" aria-label="계정과목"></div>
+    </header>
+    <div id="ledger-view" class="ledger-view" tabindex="0" role="region" aria-label="거래처원장" aria-busy="false">
+      <p id="ledger-message" class="empty"></p>
+      <table id="ledger-table" hidden>
+        <thead><tr><th scope="col">날짜</th><th scope="col">적요</th><th scope="col" class="money">차변</th><th scope="col" class="money">대변</th><th scope="col" class="money">잔액</th></tr></thead>
+        <tbody id="ledger-lines"></tbody>
+      </table>
+    </div>
+    <footer class="dialog-actions">
       <button type="button" class="secondary" id="vendor-print">원장 인쇄</button>
       <button type="button" class="primary" id="vendor-excel">전달용 엑셀 저장</button>
-    </div>
+    </footer>
   </dialog>
   <div id="notification" role="status" hidden></div>
 </body>

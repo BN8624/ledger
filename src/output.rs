@@ -5,6 +5,7 @@ use anyhow::Result;
 use calamine::Data;
 use chrono::NaiveDate;
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Url, Workbook, Worksheet};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -48,7 +49,8 @@ impl From<Input> for Report {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum LineKind {
     Opening,
     Transaction,
@@ -56,7 +58,8 @@ enum LineKind {
     Cumulative,
 }
 
-struct Line<'a> {
+#[derive(Serialize)]
+pub(crate) struct Line<'a> {
     date: Option<NaiveDate>,
     memo: &'a str,
     debit: i64,
@@ -84,7 +87,7 @@ fn totals<'a>(lines: &mut Vec<Line<'a>>, month: (i64, i64), cumulative: (i64, i6
     });
 }
 
-fn ledger_lines(vendor: &Vendor) -> Vec<Line<'_>> {
+pub(crate) fn ledger_lines(vendor: &Vendor) -> Vec<Line<'_>> {
     let mut lines = Vec::with_capacity(vendor.transactions.len() + 25);
     let mut balance = vendor.opening;
     let mut cumulative = vendor.account.opening_columns(balance);

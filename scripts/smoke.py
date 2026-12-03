@@ -1,4 +1,4 @@
-"""Exercise the installed app's ledger engine using synthetic inputs."""
+"""Exercise the packaged app's ledger engine using synthetic inputs."""
 import io
 import json
 import sys
@@ -30,7 +30,7 @@ def fixture(root):
 def analyze(url, ledger, opening):
     boundary = "ledger-install-check-4bd312"
     body = bytearray()
-    for name, value in (("period", "2026-11"), ("cadence", "monthly"), ("ledger", ledger), ("openings", opening)):
+    for name, value in (("files", opening), ("files", ledger)):
         body.extend(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"".encode())
         if isinstance(value, Path):
             body.extend(f'; filename="{value.name}"\r\n\r\n'.encode())
@@ -49,6 +49,7 @@ def analyze(url, ledger, opening):
 def main():
     url = sys.argv[1]
     result = analyze(url, *fixture(Path(sys.argv[2])))
+    assert result["end"] == "2026-11-30"
     assert [(row["key"], row["balance"]) for row in result["rows"]] == [("108:000789", 1000)]
     selection = json.dumps({"keys": ["108:000789"]}).encode()
     headers = {"Content-Type": "application/json"}
@@ -57,10 +58,15 @@ def main():
         book = openpyxl.load_workbook(io.BytesIO(response.read()))
     assert len(book.sheetnames) == 1 and book.active["E10"].value == 1000
     book.close()
+    with urlopen(Request(base + "detail", data=selection, headers=headers), timeout=15) as response:
+        ledger_details, = json.load(response)
+    assert ledger_details["account"] == "외상매출금"
+    assert [row["kind"] for row in ledger_details["lines"]] == ["transaction", "month", "cumulative"]
+    assert ledger_details["lines"][0]["balance"] == 1000
     with urlopen(Request(base + "print", data=selection, headers=headers), timeout=15) as response:
         html = response.read().decode()
     assert html.count("<section>") == 1 and "검증 거래처" in html and "A4 portrait" in html
-    print("Installed app analyzed synthetic ledgers, generated a vendor-only workbook and rendered print content.")
+    print("Unpacked app inferred the period, showed vendor ledger details and generated workbook and print content.")
 
 
 if __name__ == "__main__":
