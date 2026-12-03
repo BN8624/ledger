@@ -451,7 +451,11 @@ mod tests {
 
     fn receivable(opening: i64, postings: &[(u32, u32, i64)]) -> Vendor {
         Vendor {
-            account: Account::Receivable,
+            account: Account {
+                code: "108".into(),
+                name: "외상매출금".into(),
+                side: BalanceSide::Debit,
+            },
             code: "000001".into(),
             name: "거래처".into(),
             opening,

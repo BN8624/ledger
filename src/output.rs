@@ -16,6 +16,7 @@ pub struct Report {
     pub coverage: Vec<String>,
     pub balances: BTreeMap<Account, i64>,
     pub rows: Vec<ResultRow>,
+    pub unassigned: Vec<Unassigned>,
     pub zero: usize,
     ledger: RawBook,
     openings: RawBook,
@@ -30,8 +31,8 @@ impl From<Input> for Report {
             .filter_map(|vendor| review(vendor, input.period.end))
             .collect();
         rows.sort_by(|a, b| {
-            (a.category, a.vendor.account)
-                .cmp(&(b.category, b.vendor.account))
+            (a.category, &a.vendor.account)
+                .cmp(&(b.category, &b.vendor.account))
                 .then_with(|| b.balance.unsigned_abs().cmp(&a.balance.unsigned_abs()))
                 .then_with(|| a.vendor.code.cmp(&b.vendor.code))
         });
@@ -43,9 +44,16 @@ impl From<Input> for Report {
             balances: input.account_balances,
             zero: count - rows.len(),
             rows,
+            unassigned: input.unassigned,
             ledger: input.ledger,
             openings: input.openings,
         }
+    }
+}
+
+impl Report {
+    pub fn source_sheet_name(&self, source: Location) -> &str {
+        &self.ledger[source.sheet].name
     }
 }
 
@@ -225,11 +233,7 @@ fn ledger_sheet(
     ws.write_string_with_format(
         6,
         1,
-        format!(
-            "계정과목 : [{}]{}",
-            vendor.account.code(),
-            vendor.account.name()
-        ),
+        format!("계정과목 : {}", vendor.account.label()),
         &text,
     )?;
     ws.merge_range(
@@ -404,29 +408,32 @@ fn workbook_summary(
     if let Some(name) = raw_openings.first() {
         ws.write_url(top, 3, local_url(name, "A1", "원본 초기이월 보기"))?;
     }
+    if scope == "이상거래 거래처원장" && !report.unassigned.is_empty() {
+        let caption = format!("코드 없는 전표 {}건", report.unassigned.len());
+        ws.write_url(top, 6, local_url("코드_없는_전표", "A1", &caption))?;
+    }
     top += 2;
-    ws.write_row_with_format(
-        top,
-        0,
-        ["유형", "외상매출금", "외상매입금", "미지급금", "대상 건수"],
-        &header,
-    )?;
-    for category in Category::ALL {
-        if (category == Category::Review) != (scope == "이상거래 거래처원장") {
-            continue;
-        }
+    let categories: Vec<_> = Category::ALL
+        .into_iter()
+        .filter(|&category| (category == Category::Review) == (scope == "이상거래 거래처원장"))
+        .collect();
+    let labels = std::iter::once("계정과목")
+        .chain(categories.iter().map(|c| c.name()))
+        .chain(["대상 건수"]);
+    ws.write_row_with_format(top, 0, labels, &header)?;
+    for account in report.balances.keys() {
         top += 1;
-        ws.write_string(top, 0, category.name())?;
+        ws.write_string(top, 0, account.name())?;
         let mut count = 0;
-        for (i, account) in Account::ALL.into_iter().enumerate() {
+        for (i, &category) in categories.iter().enumerate() {
             let n = chosen
                 .iter()
-                .filter(|r| r.vendor.account == account && r.category == category)
+                .filter(|r| &r.vendor.account == account && r.category == category)
                 .count();
             ws.write_number(top, i as u16 + 1, n as f64)?;
             count += n;
         }
-        ws.write_number(top, 4, count as f64)?;
+        ws.write_number(top, categories.len() as u16 + 1, count as f64)?;
     }
     top += 2;
     ws.write_row_with_format(
@@ -545,11 +552,71 @@ fn evidence_sheet(
     Ok(())
 }
 
+fn unassigned_sheet(wb: &mut Workbook, report: &Report, raw_ledger: &[String]) -> Result<()> {
+    let ws = wb.add_worksheet();
+    ws.set_name("코드_없는_전표")?;
+    ws.set_screen_gridlines(false);
+    let header = Format::new()
+        .set_bold()
+        .set_background_color(Color::RGB(INK))
+        .set_font_color(Color::White);
+    let number = Format::new().set_num_format(MONEY);
+    for (col, width) in [18., 15., 34., 42., 17., 17., 17., 22.]
+        .into_iter()
+        .enumerate()
+    {
+        ws.set_column_width(col as u16, width)?;
+    }
+    ws.write_row_with_format(
+        0,
+        0,
+        [
+            "계정과목",
+            "날짜",
+            "원장 거래처명",
+            "적요",
+            "차변",
+            "대변",
+            "계정 원장 잔액",
+            "원본 행",
+        ],
+        &header,
+    )?;
+    for (i, entry) in report.unassigned.iter().enumerate() {
+        let row = i as u32 + 1;
+        let tx = &entry.transaction;
+        ws.write_string(row, 0, entry.account.name())?;
+        ws.write_string(row, 1, tx.date.to_string())?;
+        ws.write_row(row, 2, [&entry.name, &tx.memo])?;
+        for (column, amount) in [(4, tx.debit), (5, tx.credit), (6, entry.balance)] {
+            ws.write_number_with_format(row, column, amount as f64, &number)?;
+        }
+        let cell = format!("A{}", tx.source.row);
+        let caption = format!(
+            "{} {}행",
+            report.source_sheet_name(tx.source),
+            tx.source.row
+        );
+        ws.write_url(
+            row,
+            7,
+            local_url(&raw_ledger[tx.source.sheet], &cell, &caption),
+        )?;
+    }
+    ws.set_freeze_panes(1, 0)?;
+    ws.autofilter(0, 0, report.unassigned.len() as u32, 7)?;
+    Ok(())
+}
+
 pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Result<Vec<u8>> {
     let mut workbook = Workbook::new();
-    let mut used: BTreeSet<String> = ["요약".into(), "잔액_확인근거".into()]
-        .into_iter()
-        .collect();
+    let mut used: BTreeSet<String> = [
+        "요약".into(),
+        "잔액_확인근거".into(),
+        "코드_없는_전표".into(),
+    ]
+    .into_iter()
+    .collect();
     let raw_ledger: Vec<_> = report
         .ledger
         .iter()
@@ -587,7 +654,7 @@ pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Res
                 &format!(
                     "{} {} {}",
                     row.vendor.code,
-                    row.vendor.account.code(),
+                    row.vendor.account.key(),
                     row.vendor.name
                 ),
                 &mut used,
@@ -617,6 +684,9 @@ pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Res
         )?;
     }
     if audit.is_some() {
+        if audit == Some("이상거래 거래처원장") && !report.unassigned.is_empty() {
+            unassigned_sheet(&mut workbook, report, &raw_ledger)?;
+        }
         evidence_sheet(&mut workbook, chosen, &raw_ledger, &raw_openings)?;
         for (sheet, name) in report
             .ledger
@@ -667,8 +737,8 @@ pub fn print_html(report: &Report, chosen: &[&ResultRow]) -> String {
         let _ = write!(html, "<section><table><colgroup><col class=\"date\"><col class=\"memo\"><col><col><col></colgroup>
 <thead><tr><td class=\"title\" colspan=\"5\">거래처 원장(내용)</td></tr>
 <tr><td class=\"period\" colspan=\"5\">{}</td></tr><tr><td colspan=\"5\" class=\"company\">회사명 : {}</td></tr>
-<tr><td class=\"account\" colspan=\"2\">계정과목 : [{}]{}</td><td class=\"vendor\" colspan=\"3\">거래처 : [{}] {}</td></tr><tr>",
-            report.period.label(), escape(&report.company), vendor.account.code(), vendor.account.name(),
+<tr><td class=\"account\" colspan=\"2\">계정과목 : {}</td><td class=\"vendor\" colspan=\"3\">거래처 : [{}] {}</td></tr><tr>",
+            report.period.label(), escape(&report.company), escape(&vendor.account.label()),
             escape(&vendor.code), escape(&vendor.name));
         for header in HEADERS {
             let _ = write!(html, "<th scope=\"col\">{header}</th>");

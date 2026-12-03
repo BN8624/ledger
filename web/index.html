@@ -39,26 +39,35 @@
         <div class="tabs" role="group" aria-label="거래 구분">
           <button class="tab" type="button" data-view="typed" aria-pressed="true">유형별 거래 <span></span></button>
           <button class="tab" type="button" data-view="anomaly" aria-pressed="false">이상거래 <span></span></button>
+          <button class="tab" type="button" data-view="unassigned" aria-pressed="false" hidden>코드 없음 <span></span></button>
         </div>
-        <div class="filter-bar">
-          <label class="search-label"><span class="sr">거래처 찾기</span><input id="search" type="search" placeholder="거래처명 또는 코드 검색"></label>
-          <label><span class="sr">계정과목</span><select id="account"><option value="">모든 계정</option><option value="108">외상매출금</option><option value="251">외상매입금</option><option value="253">미지급금</option></select></label>
-          <label id="category-filter"><span class="sr">잔액 유형</span><select id="category"><option value="">모든 유형</option><option value="1">마감월 발생분</option><option value="2">두 달 뒤 정산</option><option value="3">기초이월 그대로</option></select></label>
-        </div>
-        <div class="selection-bar">
-          <span id="selection-label"></span>
-          <div>
-            <button type="button" class="secondary" id="batch-print">일괄 인쇄</button>
-            <button type="button" class="primary" id="batch-excel">거래처원장만 엑셀로</button>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th><input id="select-all" type="checkbox" aria-label="목록의 원장 전체 선택"></th><th>거래처</th><th>계정과목</th><th>잔액 유형</th><th class="money">마감 잔액</th><th>확인 사유</th></tr></thead>
-            <tbody id="vendors"></tbody>
+        <div id="unassigned-panel" class="table-wrap" hidden>
+          <table aria-label="거래처 코드 없는 전표">
+            <thead><tr><th scope="col">계정과목</th><th scope="col">날짜</th><th scope="col">원장 거래처명</th><th scope="col">적요</th><th scope="col" class="money">차변</th><th scope="col" class="money">대변</th><th scope="col" class="money">계정 원장 잔액</th><th scope="col">원본 행</th></tr></thead>
+            <tbody id="unassigned-rows"></tbody>
           </table>
         </div>
-        <p class="empty" id="empty" hidden>이 조건에 해당하는 거래처원장이 없습니다.</p>
+        <div id="registered-panel">
+          <div class="filter-bar">
+            <label class="search-label"><span class="sr">거래처 찾기</span><input id="search" type="search" placeholder="거래처명 또는 코드 검색"></label>
+            <label><span class="sr">계정과목</span><select id="account"><option value="">모든 계정</option></select></label>
+            <label id="category-filter"><span class="sr">잔액 유형</span><select id="category"><option value="">모든 유형</option><option value="1">마감월 발생분</option><option value="2">두 달 뒤 정산</option><option value="3">기초이월 그대로</option></select></label>
+          </div>
+          <div class="selection-bar">
+            <span id="selection-label"></span>
+            <div>
+              <button type="button" class="secondary" id="batch-print">일괄 인쇄</button>
+              <button type="button" class="primary" id="batch-excel">거래처원장만 엑셀로</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th><input id="select-all" type="checkbox" aria-label="목록의 원장 전체 선택"></th><th>거래처</th><th>계정과목</th><th>잔액 유형</th><th class="money">마감 잔액</th><th>확인 사유</th></tr></thead>
+              <tbody id="vendors"></tbody>
+            </table>
+          </div>
+          <p class="empty" id="empty" hidden>이 조건에 해당하는 거래처원장이 없습니다.</p>
+        </div>
       </div>
     </section>
   </main>

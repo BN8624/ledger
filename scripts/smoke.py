@@ -14,10 +14,11 @@ def fixture(root):
     book = openpyxl.Workbook()
     sheet = book.active
     sheet.append(["2026.01.01 ~ 2026.12.31"])
-    sheet.append(["회사명 : 설치검증", None, None, None, None, None, "계정과목 : [108]외상매출금"])
+    sheet.append(["회사명 : 설치검증", None, None, None, None, None, "계정과목 : [112]공사미수금"])
     sheet.append(["날짜", "적요", "코드", "거래처", "차변", "대변", "잔액"])
     sheet.append([None, "전기이월", None, None, None, None, 0])
     sheet.append(["11-30", "검증용 거래", "000789", "검증 거래처", 1000, None, 1000])
+    sheet.append(["11-30", "코드 없는 전표", None, None, None, 100, 900])
     book.save(ledger)
     book = openpyxl.Workbook()
     sheet = book.active
@@ -50,8 +51,11 @@ def main():
     url = sys.argv[1]
     result = analyze(url, *fixture(Path(sys.argv[2])))
     assert result["end"] == "2026-11-30"
-    assert [(row["key"], row["balance"]) for row in result["rows"]] == [("108:000789", 1000)]
-    selection = json.dumps({"keys": ["108:000789"]}).encode()
+    assert [(row["key"], row["balance"]) for row in result["rows"]] == [("112:000789", 1000)]
+    assert [(row["account_code"], row["amount"]) for row in result["balances"]] == [("112", 900)]
+    posting, = result["unassigned"]
+    assert posting["account"] == "공사미수금" and posting["credit"] == 100 and posting["row"] == 6
+    selection = json.dumps({"keys": ["112:000789"]}).encode()
     headers = {"Content-Type": "application/json"}
     base = url + f"api/review/{result['id']}/"
     with urlopen(Request(base + "ledgers", data=selection, headers=headers), timeout=15) as response:
@@ -60,13 +64,18 @@ def main():
     book.close()
     with urlopen(Request(base + "detail", data=selection, headers=headers), timeout=15) as response:
         ledger_details, = json.load(response)
-    assert ledger_details["account"] == "외상매출금"
+    assert ledger_details["account"] == "공사미수금"
     assert [row["kind"] for row in ledger_details["lines"]] == ["transaction", "month", "cumulative"]
     assert ledger_details["lines"][0]["balance"] == 1000
     with urlopen(Request(base + "print", data=selection, headers=headers), timeout=15) as response:
         html = response.read().decode()
     assert html.count("<section>") == 1 and "검증 거래처" in html and "A4 portrait" in html
-    print("Unpacked app inferred the period, showed vendor ledger details and generated workbook and print content.")
+    with urlopen(base + "workbook/anomaly", timeout=15) as response:
+        book = openpyxl.load_workbook(io.BytesIO(response.read()))
+    codes = book["코드_없는_전표"]
+    assert codes["F2"].value == 100 and codes["G2"].value == 900 and codes["H2"].hyperlink
+    book.close()
+    print("Verified the new account, separate code-less posting, vendor ledger, Excel and print content.")
 
 
 if __name__ == "__main__":

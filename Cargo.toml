@@ -1,6 +1,6 @@
 [package]
 name = "ledger-review"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "거래처 잔액 대조와 원장 출력"
 

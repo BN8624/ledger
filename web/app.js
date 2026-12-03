@@ -130,7 +130,8 @@ $('review-form').addEventListener('submit', async (event) => {
     const form = new FormData();
     for (const file of files) form.append('files', file, file.name);
     state.report = await (await checkedFetch('/api/review', { method: 'POST', body: form })).json();
-    state.view = state.report.rows.some((row) => row.category !== 4) ? 'typed' : 'anomaly';
+    state.view = state.report.rows.some((row) => row.category !== 4) ? 'typed'
+      : state.report.unassigned.length && !state.report.rows.length ? 'unassigned' : 'anomaly';
     $('search').value = '';
     $('account').value = '';
     $('category').value = '';
@@ -156,6 +157,19 @@ function node(tag, text, classname) {
 
 function showResults() {
   const report = state.report;
+  $('account').replaceChildren(new Option('모든 계정', ''),
+    ...report.balances.map((balance) => new Option(balance.account, balance.account_code)));
+  const unassignedTab = document.querySelector('[data-view="unassigned"]');
+  unassignedTab.hidden = report.unassigned.length === 0;
+  unassignedTab.querySelector('span').textContent = report.unassigned.length;
+  $('unassigned-rows').replaceChildren(...report.unassigned.map((entry) => {
+    const row = node('tr');
+    row.append(node('td', entry.account), node('td', entry.date.slice(5)), node('td', entry.name || '—'),
+      node('td', entry.memo), node('td', entry.debit ? formatMoney.format(entry.debit) : '', 'money'),
+      node('td', entry.credit ? formatMoney.format(entry.credit) : '', 'money'),
+      node('td', formatMoney.format(entry.balance), 'money'), node('td', `${entry.sheet} ${entry.row}행`));
+    return row;
+  }));
   $('review-meta').textContent = `${report.company} · ${report.end} 기준 · 잔액 0원 제외 ${report.zero}건`;
   $('coverage').replaceChildren(...report.coverage.map((line) => node('li', line)));
   $('coverage').hidden = !report.coverage.length;
@@ -171,9 +185,13 @@ function drawRows() {
   for (const tab of document.querySelectorAll('[data-view]')) {
     tab.setAttribute('aria-pressed', String(tab.dataset.view === state.view));
   }
+  const unassigned = state.view === 'unassigned';
   for (const button of document.querySelectorAll('[data-audit]')) {
-    button.hidden = button.dataset.audit !== state.view;
+    button.hidden = button.dataset.audit !== (unassigned ? 'anomaly' : state.view);
   }
+  $('registered-panel').hidden = unassigned;
+  $('unassigned-panel').hidden = !unassigned;
+  if (unassigned) return;
   $('category-filter').hidden = state.view === 'anomaly';
   const search = $('search').value.trim().toLowerCase();
   const account = $('account').value;

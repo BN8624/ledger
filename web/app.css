@@ -72,11 +72,11 @@ button.secondary:hover:not(:disabled) { background: var(--tint); }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { padding: 10px 9px; text-align: left; border-bottom: 1px solid #e8eee8; }
 th { color: var(--sub); font-size: 12px; white-space: nowrap; }
-.result-panel td:nth-child(2) { min-width: 135px; }
-.result-panel td:nth-child(3), .result-panel td:nth-child(4) { white-space: nowrap; }
-.result-panel td:nth-child(6) { color: var(--sub); min-width: 150px; }
-.result-panel td:first-child, .result-panel th:first-child { width: 38px; padding-left: 15px; }
-.result-panel td:last-child { padding-right: 15px; }
+#registered-panel td:nth-child(2) { min-width: 135px; }
+#registered-panel td:nth-child(3), #registered-panel td:nth-child(4) { white-space: nowrap; }
+#registered-panel td:nth-child(6) { color: var(--sub); min-width: 150px; }
+#registered-panel td:first-child, #registered-panel th:first-child { width: 38px; padding-left: 15px; }
+#registered-panel td:last-child { padding-right: 15px; }
 td .code { display: block; color: var(--sub); font-size: 11px; margin-top: 3px; }
 td.money { white-space: nowrap; font-weight: 740; }
 .money { text-align: right; font-variant-numeric: tabular-nums; }
@@ -115,3 +115,8 @@ dialog .close:hover { background: var(--tint); }
   .start-panel { margin-top: 28px; padding: 13px; }
   .result-heading, .selection-bar { align-items: flex-start; flex-direction: column; }
 }
+
+.tab[data-view="unassigned"] { color: #795018; }
+.tab[data-view="unassigned"][aria-pressed="true"] { border-bottom-color: #9c6b26; }
+#unassigned-panel td { white-space: nowrap; }
+#unassigned-panel td:nth-child(3), #unassigned-panel td:nth-child(4) { white-space: normal; min-width: 120px; }

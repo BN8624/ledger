@@ -1,48 +1,61 @@
 use anyhow::{Result, ensure};
 use calamine::Data;
 use chrono::{Datelike, NaiveDate};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub enum Account {
-    Receivable,
-    Payable,
-    OtherPayable,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BalanceSide {
+    Debit,
+    Credit,
+}
+
+impl BalanceSide {
+    pub fn change(self, debit: i64, credit: i64) -> i64 {
+        match self {
+            Self::Debit => debit - credit,
+            Self::Credit => credit - debit,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Account {
+    pub code: String,
+    pub name: String,
+    pub side: BalanceSide,
 }
 
 impl Account {
-    pub const ALL: [Self; 3] = [Self::Receivable, Self::Payable, Self::OtherPayable];
-
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Receivable => "108",
-            Self::Payable => "251",
-            Self::OtherPayable => "253",
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Receivable => "외상매출금",
-            Self::Payable => "외상매입금",
-            Self::OtherPayable => "미지급금",
-        }
-    }
-
-    pub fn debit_normal(self) -> bool {
-        self == Self::Receivable
-    }
-
-    pub fn change(self, debit: i64, credit: i64) -> i64 {
-        if self.debit_normal() {
-            debit - credit
+    pub fn key(&self) -> &str {
+        if self.code.is_empty() {
+            &self.name
         } else {
-            credit - debit
+            &self.code
         }
     }
 
-    pub fn opening_columns(self, value: i64) -> (i64, i64) {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn label(&self) -> String {
+        if self.code.is_empty() {
+            self.name.clone()
+        } else {
+            format!("[{}]{}", self.code, self.name)
+        }
+    }
+
+    pub fn debit_normal(&self) -> bool {
+        self.side == BalanceSide::Debit
+    }
+
+    pub fn change(&self, debit: i64, credit: i64) -> i64 {
+        self.side.change(debit, credit)
+    }
+
+    pub fn opening_columns(&self, value: i64) -> (i64, i64) {
         if self.debit_normal() {
             (value, 0)
         } else {
@@ -148,8 +161,15 @@ pub struct Vendor {
 
 impl Vendor {
     pub fn key(&self) -> String {
-        format!("{}:{}", self.account.code(), self.code)
+        format!("{}:{}", self.account.key(), self.code)
     }
+}
+
+pub struct Unassigned {
+    pub account: Account,
+    pub transaction: Transaction,
+    pub name: String,
+    pub balance: i64,
 }
 
 pub struct Input {
@@ -158,6 +178,7 @@ pub struct Input {
     pub latest: Option<NaiveDate>,
     pub coverage: Vec<String>,
     pub vendors: Vec<Vendor>,
+    pub unassigned: Vec<Unassigned>,
     pub account_balances: BTreeMap<Account, i64>,
     pub ledger: RawBook,
     pub openings: RawBook,

@@ -19,7 +19,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use model::{Account, Cadence, Category, Period, ResultRow};
+use model::{Cadence, Category, Period, ResultRow};
 use output::Report;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -84,14 +84,15 @@ struct ReviewResponse<'a> {
     coverage: &'a [String],
     zero: usize,
     rows: Vec<RowResponse<'a>>,
-    balances: Vec<AccountBalance>,
+    unassigned: Vec<UnassignedResponse<'a>>,
+    balances: Vec<AccountBalance<'a>>,
 }
 
 #[derive(Serialize)]
 struct RowResponse<'a> {
     key: String,
-    account: &'static str,
-    account_code: &'static str,
+    account: &'a str,
+    account_code: &'a str,
     vendor_code: &'a str,
     name: &'a str,
     category: u8,
@@ -101,9 +102,23 @@ struct RowResponse<'a> {
 }
 
 #[derive(Serialize)]
-struct AccountBalance {
-    account: &'static str,
+struct AccountBalance<'a> {
+    account: &'a str,
+    account_code: &'a str,
     amount: i64,
+}
+
+#[derive(Serialize)]
+struct UnassignedResponse<'a> {
+    account: &'a str,
+    date: chrono::NaiveDate,
+    name: &'a str,
+    memo: &'a str,
+    debit: i64,
+    credit: i64,
+    balance: i64,
+    sheet: &'a str,
+    row: usize,
 }
 
 fn show_report(id: &str, report: &Report) -> Response {
@@ -113,7 +128,7 @@ fn show_report(id: &str, report: &Report) -> Response {
         .map(|row| RowResponse {
             key: row.vendor.key(),
             account: row.vendor.account.name(),
-            account_code: row.vendor.account.code(),
+            account_code: row.vendor.account.key(),
             vendor_code: &row.vendor.code,
             name: &row.vendor.name,
             category: row.category as u8,
@@ -131,11 +146,31 @@ fn show_report(id: &str, report: &Report) -> Response {
         coverage: &report.coverage,
         zero: report.zero,
         rows,
-        balances: Account::ALL
-            .into_iter()
-            .map(|a| AccountBalance {
-                account: a.name(),
-                amount: report.balances[&a],
+        unassigned: report
+            .unassigned
+            .iter()
+            .map(|entry| {
+                let tx = &entry.transaction;
+                UnassignedResponse {
+                    account: entry.account.name(),
+                    date: tx.date,
+                    name: &entry.name,
+                    memo: &tx.memo,
+                    debit: tx.debit,
+                    credit: tx.credit,
+                    balance: entry.balance,
+                    sheet: report.source_sheet_name(tx.source),
+                    row: tx.source.row,
+                }
+            })
+            .collect(),
+        balances: report
+            .balances
+            .iter()
+            .map(|(account, &amount)| AccountBalance {
+                account: account.name(),
+                account_code: account.key(),
+                amount,
             })
             .collect(),
     };
@@ -361,7 +396,7 @@ async fn ledger_workbook(
 #[derive(Serialize)]
 struct LedgerDetail<'a> {
     key: String,
-    account: &'static str,
+    account: &'a str,
     lines: Vec<output::Line<'a>>,
 }
 
