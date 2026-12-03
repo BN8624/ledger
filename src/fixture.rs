@@ -1,0 +1,59 @@
+//! Synthetic ledger and opening-balance workbooks shared by tests.
+//!
+//! Account 108 has one vendor whose opening balance is untouched (기초이월 그대로).
+//! Account 112 has a vendor with a November charge (마감월 발생분), a vendor whose
+//! payment truncated the charge below 1,000 won (이상거래), and one posting without
+//! a vendor code.
+
+use rust_xlsxwriter::{Workbook, XlsxError};
+
+pub const RECENT: &str = "112:000789";
+pub const TRUNCATED: &str = "112:000456";
+pub const OPENING: &str = "108:000123";
+
+pub fn books(recent_name: &str) -> Result<[Vec<u8>; 2], XlsxError> {
+    let header = ["날짜", "적요", "코드", "거래처", "차변", "대변", "잔액"];
+    let mut ledger = Workbook::new();
+    let sheet = ledger.add_worksheet();
+    sheet.write_string(0, 0, "2026.01.01 ~ 2026.12.31")?;
+    sheet.write_string(1, 0, "회사명 : 출력검증")?;
+    sheet.write_string(1, 6, "계정과목 : [108]외상매출금")?;
+    sheet.write_row(2, 0, header)?;
+    sheet.write_string(3, 1, "전기이월")?;
+    sheet.write_number(3, 4, 5000)?;
+    sheet.write_number(3, 6, 5000)?;
+    sheet.write_string(5, 6, "계정과목 : [112]공사미수금")?;
+    sheet.write_row(6, 0, header)?;
+    sheet.write_string(7, 1, "전기이월")?;
+    sheet.write_number(7, 6, 0)?;
+    sheet.write_row(8, 0, ["11-30", "검증용 거래", "000789", recent_name])?;
+    sheet.write_number(8, 4, 1000)?;
+    sheet.write_number(8, 6, 1000)?;
+    sheet.write_row(9, 0, ["11-30", "코드 없는 전표"])?;
+    sheet.write_number(9, 5, 100)?;
+    sheet.write_number(9, 6, 900)?;
+    sheet.write_row(
+        10,
+        0,
+        ["11-30", "절사 검증용 거래", "000456", "절사 거래처"],
+    )?;
+    sheet.write_number(10, 4, 750_200)?;
+    sheet.write_number(10, 6, 751_100)?;
+    sheet.write_row(
+        11,
+        0,
+        ["11-30", "절사 검증용 정산", "000456", "절사 거래처"],
+    )?;
+    sheet.write_number(11, 5, 750_000)?;
+    sheet.write_number(11, 6, 1100)?;
+
+    let mut openings = Workbook::new();
+    let sheet = openings.add_worksheet();
+    sheet.write_string(0, 0, "회사명 : 출력검증")?;
+    sheet.write_string(0, 2, "년도 : 2026년")?;
+    sheet.write_row(1, 0, ["코드", "거래처명", "코드", "계정과목", "금액"])?;
+    sheet.write_row(2, 0, ["000123", "이월 거래처", "10800", "외상매출금"])?;
+    sheet.write_number(2, 4, 5000)?;
+
+    Ok([ledger.save_to_buffer()?, openings.save_to_buffer()?])
+}

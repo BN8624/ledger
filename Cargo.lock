@@ -1337,6 +1337,7 @@ dependencies = [
  "tao",
  "tempfile",
  "tokio",
+ "tower",
  "uuid",
  "webview2-com",
  "windows",

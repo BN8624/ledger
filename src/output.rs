@@ -877,3 +877,247 @@ pub fn print_html(report: &Report, chosen: &[&ResultRow]) -> String {
     html.push_str("</main></body></html>");
     html
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{self, OPENING, RECENT, TRUNCATED};
+    use calamine::{Reader, open_workbook_auto_from_rs};
+    use std::io::Cursor;
+
+    type Book = calamine::Sheets<Cursor<Vec<u8>>>;
+
+    fn report(recent_name: &str) -> anyhow::Result<Report> {
+        Ok(Report::from(crate::import::parse(fixture::books(
+            recent_name,
+        )?)?))
+    }
+
+    fn rows<'a>(report: &'a Report, keys: &[&str]) -> Vec<&'a ResultRow> {
+        keys.iter()
+            .map(|key| {
+                report
+                    .rows
+                    .iter()
+                    .find(|row| row.vendor.key() == *key)
+                    .unwrap_or_else(|| panic!("missing {key}"))
+            })
+            .collect()
+    }
+
+    fn open(bytes: Vec<u8>) -> anyhow::Result<Book> {
+        Ok(open_workbook_auto_from_rs(Cursor::new(bytes))?)
+    }
+
+    fn cell(book: &mut Book, sheet: &str, row: u32, col: u32) -> Data {
+        let range = book.worksheet_range(sheet).unwrap();
+        range.get_value((row, col)).cloned().unwrap_or(Data::Empty)
+    }
+
+    fn text(value: &str) -> Data {
+        Data::String(value.into())
+    }
+
+    #[test]
+    fn delivery_workbook_holds_only_the_chosen_ledgers() -> anyhow::Result<()> {
+        let report = report("검증 거래처")?;
+        let chosen = rows(&report, &[RECENT, OPENING, TRUNCATED]);
+        let mut book = open(excel(&report, &chosen, None)?)?;
+        assert_eq!(
+            book.sheet_names(),
+            [
+                "000789 112 검증 거래처",
+                "000123 108 이월 거래처",
+                "000456 112 절사 거래처"
+            ]
+        );
+
+        let sheet = "000789 112 검증 거래처";
+        assert_eq!(cell(&mut book, sheet, 0, 0), text("거래처 원장(내용)"));
+        assert_eq!(
+            cell(&mut book, sheet, 2, 0),
+            text("2026.01.01 ~ 2026.11.30")
+        );
+        assert_eq!(cell(&mut book, sheet, 5, 0), text("회사명 : 출력검증"));
+        assert_eq!(
+            cell(&mut book, sheet, 6, 1),
+            text("계정과목 : [112]공사미수금")
+        );
+        assert_eq!(
+            cell(&mut book, sheet, 6, 2),
+            text("거래처 : [000789] 검증 거래처")
+        );
+        for (col, header) in HEADERS.iter().enumerate() {
+            assert_eq!(cell(&mut book, sheet, 8, col as u32), text(header));
+        }
+        // Transaction, then the month and cumulative totals.
+        assert_eq!(cell(&mut book, sheet, 9, 0), text("11-30"));
+        assert_eq!(cell(&mut book, sheet, 9, 1), text("검증용 거래"));
+        assert_eq!(cell(&mut book, sheet, 9, 2), Data::Float(1000.0));
+        assert_eq!(cell(&mut book, sheet, 9, 4), Data::Float(1000.0));
+        assert_eq!(cell(&mut book, sheet, 10, 1), text("[ 월     계 ]"));
+        assert_eq!(cell(&mut book, sheet, 11, 1), text("[ 누     계 ]"));
+        assert_eq!(cell(&mut book, sheet, 11, 2), Data::Float(1000.0));
+        assert_eq!(cell(&mut book, sheet, 12, 1), Data::Empty);
+
+        // An untouched opening balance prints as a single 전기이월 line.
+        let sheet = "000123 108 이월 거래처";
+        assert_eq!(cell(&mut book, sheet, 9, 1), text("전기이월"));
+        assert_eq!(cell(&mut book, sheet, 9, 2), Data::Float(5000.0));
+        assert_eq!(cell(&mut book, sheet, 9, 4), Data::Float(5000.0));
+        assert_eq!(cell(&mut book, sheet, 10, 1), Data::Empty);
+
+        // Debits and credits stay in their own columns, and the balance runs down.
+        let sheet = "000456 112 절사 거래처";
+        let amounts = |book: &mut Book, row| -> Vec<Data> {
+            (2..5).map(|col| cell(book, sheet, row, col)).collect()
+        };
+        assert_eq!(
+            amounts(&mut book, 9),
+            [Data::Float(750_200.0), Data::Empty, Data::Float(750_200.0)]
+        );
+        assert_eq!(
+            amounts(&mut book, 10),
+            [Data::Empty, Data::Float(750_000.0), Data::Float(200.0)]
+        );
+        for total in [11, 12] {
+            assert_eq!(
+                amounts(&mut book, total),
+                [Data::Float(750_200.0), Data::Float(750_000.0), Data::Empty]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anomaly_workbook_adds_codeless_postings_and_truncations() -> anyhow::Result<()> {
+        let report = report("검증 거래처")?;
+        let chosen = rows(&report, &[TRUNCATED]);
+        let mut book = open(excel(&report, &chosen, Some("이상거래 거래처원장"))?)?;
+        assert_eq!(
+            book.sheet_names(),
+            [
+                "요약",
+                "000456 112 절사 거래처",
+                "코드_없는_전표",
+                "잔액_확인근거",
+                "절사_차액",
+                "원본원장",
+                "원본_초기이월",
+            ]
+        );
+
+        assert_eq!(cell(&mut book, "요약", 0, 0), text("이상거래 거래처원장"));
+        let range = book.worksheet_range("요약")?;
+        let vendor_row = range
+            .rows()
+            .position(|row| row.get(2) == Some(&text("000456")))
+            .expect("summary lists the vendor");
+        let row = &range.rows().nth(vendor_row).unwrap();
+        assert_eq!(row[0], text("이상거래"));
+        assert_eq!(row[1], text("공사미수금"));
+        assert_eq!(row[3], text("절사 거래처"));
+        assert_eq!(row[8], Data::Float(200.0));
+
+        let sheet = "코드_없는_전표";
+        assert_eq!(cell(&mut book, sheet, 1, 0), text("공사미수금"));
+        assert_eq!(cell(&mut book, sheet, 1, 1), text("2026-11-30"));
+        assert_eq!(cell(&mut book, sheet, 1, 3), text("코드 없는 전표"));
+        assert_eq!(cell(&mut book, sheet, 1, 5), Data::Float(100.0));
+        assert_eq!(cell(&mut book, sheet, 1, 6), Data::Float(900.0));
+        assert_eq!(cell(&mut book, sheet, 1, 7), text("Sheet1 10행"));
+
+        let sheet = "절사_차액";
+        let amounts: Vec<_> = (3..6).map(|col| cell(&mut book, sheet, 1, col)).collect();
+        assert_eq!(
+            amounts,
+            [
+                Data::Float(750_200.0),
+                Data::Float(750_000.0),
+                Data::Float(200.0)
+            ]
+        );
+        assert_eq!(cell(&mut book, sheet, 1, 6), text("2026-11-30 · 11행"));
+        assert_eq!(cell(&mut book, sheet, 1, 7), text("2026-11-30 · 12행"));
+
+        // The raw source sheets keep their original cell positions.
+        assert_eq!(cell(&mut book, "원본원장", 10, 1), text("절사 검증용 거래"));
+        assert_eq!(cell(&mut book, "원본_초기이월", 2, 4), Data::Float(5000.0));
+        Ok(())
+    }
+
+    #[test]
+    fn typed_workbook_omits_anomaly_only_sheets() -> anyhow::Result<()> {
+        let report = report("검증 거래처")?;
+        let chosen: Vec<_> = report
+            .rows
+            .iter()
+            .filter(|row| row.category != Category::Review)
+            .collect();
+        let mut book = open(excel(&report, &chosen, Some("유형별 거래처원장"))?)?;
+        assert_eq!(
+            book.sheet_names(),
+            [
+                "요약",
+                "000789 112 검증 거래처",
+                "000123 108 이월 거래처",
+                "잔액_확인근거",
+                "원본원장",
+                "원본_초기이월",
+            ]
+        );
+        let evidence = book.worksheet_range("잔액_확인근거")?;
+        let notes: Vec<_> = evidence
+            .rows()
+            .skip(1)
+            .map(|row| (row[1].to_string(), row[8].to_string()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("000789".into(), "9행".into()),
+                ("000123".into(), "3행".into())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn print_page_escapes_vendor_text() -> anyhow::Result<()> {
+        let report = report("<b>A&B</b>")?;
+        let chosen = rows(&report, &[RECENT, OPENING]);
+        let html = print_html(&report, &chosen);
+        assert_eq!(html.matches("<section>").count(), 2);
+        assert!(html.contains("원장 2건 · A4 세로"));
+        assert!(html.contains("거래처 : [000789] &lt;b&gt;A&amp;B&lt;/b&gt;"));
+        assert!(!html.contains("<b>"));
+        assert!(
+            html.contains(
+                "<td>11-30</td><td>검증용 거래</td><td>1,000</td><td></td><td>1,000</td>"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sheet_names_fit_excel_rules() {
+        let mut used = BTreeSet::from(["요약".to_owned()]);
+        assert_eq!(sheet_name("요약", &mut used), "요약 2");
+        assert_eq!(sheet_name("a/b:c*d?[e]", &mut used), "a b c d  e");
+        let long = "가".repeat(40);
+        let first = sheet_name(&long, &mut used);
+        let second = sheet_name(&long, &mut used);
+        assert_eq!(first.chars().count(), 31);
+        assert_eq!(second, format!("{} 2", "가".repeat(29)));
+        assert_eq!(sheet_name("ABC", &mut used), "ABC");
+        assert_eq!(sheet_name("abc", &mut used), "abc 2");
+    }
+
+    #[test]
+    fn comma_groups_thousands() {
+        assert_eq!(comma(0), "0");
+        assert_eq!(comma(999), "999");
+        assert_eq!(comma(1000), "1,000");
+        assert_eq!(comma(-1_234_567), "-1,234,567");
+    }
+}

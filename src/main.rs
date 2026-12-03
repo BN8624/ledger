@@ -5,6 +5,8 @@
 
 #[cfg(all(windows, feature = "windows-desktop"))]
 mod desktop;
+#[cfg(test)]
+mod fixture;
 mod import;
 mod model;
 mod output;
@@ -537,5 +539,259 @@ async fn main() -> Result<()> {
 fn main() {
     if let Err(error) = desktop::run() {
         desktop::show_error(&format!("{error:#}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{self, OPENING, RECENT, TRUNCATED};
+    use axum::{body::to_bytes, http::Request};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    const BOUNDARY: &str = "ledger-test-boundary";
+
+    fn upload(files: &[&[u8]]) -> Request<Body> {
+        let mut body = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            body.extend(
+                format!(
+                    "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"files\"; \
+                     filename=\"{i}.xlsx\"\r\n\r\n"
+                )
+                .bytes(),
+            );
+            body.extend(*file);
+            body.extend(b"\r\n");
+        }
+        body.extend(format!("--{BOUNDARY}--\r\n").bytes());
+        Request::post("/api/review")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    fn select(path: String, keys: &[&str]) -> Request<Body> {
+        Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "keys": keys }).to_string()))
+            .unwrap()
+    }
+
+    async fn send(app: &App, request: Request<Body>) -> (StatusCode, Response) {
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        (response.status(), response)
+    }
+
+    async fn body(response: Response) -> Vec<u8> {
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    async fn json(response: Response) -> Value {
+        serde_json::from_slice(&body(response).await).unwrap()
+    }
+
+    async fn analyzed(app: &App) -> Value {
+        let [ledger, openings] = fixture::books("검증 거래처").unwrap();
+        let (status, response) = send(app, upload(&[&openings, &ledger])).await;
+        assert_eq!(status, StatusCode::OK);
+        json(response).await
+    }
+
+    async fn error(app: &App, request: Request<Body>) -> (StatusCode, String) {
+        let (status, response) = send(app, request).await;
+        let message = json(response).await["message"].as_str().unwrap().to_owned();
+        (status, message)
+    }
+
+    #[tokio::test]
+    async fn review_lists_balances_unassigned_postings_and_truncations() {
+        let app = App::default();
+        let report = analyzed(&app).await;
+        assert_eq!(report["company"], "출력검증");
+        assert_eq!(report["start"], "2026-01-01");
+        assert_eq!(report["end"], "2026-11-30");
+        let rows: Vec<_> = report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["key"].as_str().unwrap(),
+                    row["category"].as_u64().unwrap(),
+                    row["balance"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [(RECENT, 1, 1000), (OPENING, 3, 5000), (TRUNCATED, 4, 200)]
+        );
+        let truncation = &report["rows"][2]["truncations"][0];
+        assert_eq!(truncation["difference"], 200);
+        assert_eq!(truncation["charges"][0]["row"], 11);
+        assert_eq!(truncation["payment"]["row"], 12);
+        assert_eq!(report["unassigned"][0]["credit"], 100);
+        assert_eq!(report["unassigned"][0]["row"], 10);
+        assert_eq!(report["balances"][0]["amount"], 5000);
+        assert_eq!(report["balances"][1]["amount"], 1100);
+    }
+
+    #[tokio::test]
+    async fn downloads_details_and_print_use_the_session() {
+        let app = App::default();
+        let id = analyzed(&app).await["id"].as_str().unwrap().to_owned();
+        let base = format!("/api/review/{id}");
+
+        let (status, response) = send(&app, select(format!("{base}/ledgers"), &[RECENT])).await;
+        assert_eq!(status, StatusCode::OK);
+        let disposition = response.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap();
+        assert!(disposition.ends_with(&format!(
+            "filename*=UTF-8''{}",
+            encoded_filename("000789_검증 거래처_거래처원장_2026-11.xlsx")
+        )));
+        assert!(body(response).await.starts_with(b"PK"));
+
+        let (status, response) =
+            send(&app, select(format!("{base}/ledgers"), &[RECENT, OPENING])).await;
+        assert_eq!(status, StatusCode::OK);
+        let disposition = response.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap();
+        assert!(disposition.contains(&encoded_filename("선택_거래처원장_2026-11.xlsx")));
+
+        let (status, response) = send(&app, select(format!("{base}/detail"), &[RECENT])).await;
+        assert_eq!(status, StatusCode::OK);
+        let detail = json(response).await;
+        assert_eq!(detail[0]["account"], "공사미수금");
+        let kinds: Vec<_> = detail[0]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["transaction", "month", "cumulative"]);
+
+        let (status, response) = send(&app, select(format!("{base}/print"), &[RECENT])).await;
+        assert_eq!(status, StatusCode::OK);
+        let html = String::from_utf8(body(response).await).unwrap();
+        assert!(html.contains("[000789] 검증 거래처"));
+
+        for group in ["typed", "anomaly"] {
+            let request = Request::get(format!("{base}/workbook/{group}"))
+                .body(Body::empty())
+                .unwrap();
+            let (status, response) = send(&app, request).await;
+            assert_eq!(status, StatusCode::OK, "{group}");
+            assert!(body(response).await.starts_with(b"PK"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_uploads_and_selections() {
+        let app = App::default();
+        let [ledger, openings] = fixture::books("검증 거래처").unwrap();
+        assert_eq!(
+            error(&app, upload(&[&ledger])).await,
+            (
+                StatusCode::BAD_REQUEST,
+                "거래처별 초기이월과 계정별 원장을 넣으세요.".into()
+            )
+        );
+        assert_eq!(
+            error(&app, upload(&[&ledger, &openings, &ledger])).await,
+            (
+                StatusCode::BAD_REQUEST,
+                "엑셀 파일 두 개를 넣으세요.".into()
+            )
+        );
+        assert_eq!(
+            error(&app, upload(&[&ledger, &ledger])).await,
+            (
+                StatusCode::BAD_REQUEST,
+                "거래처별 초기이월과 계정별 원장을 하나씩 넣으세요.".into()
+            )
+        );
+
+        let id = analyzed(&app).await["id"].as_str().unwrap().to_owned();
+        let base = format!("/api/review/{id}");
+        let bad = StatusCode::BAD_REQUEST;
+        assert_eq!(
+            error(&app, select(format!("{base}/ledgers"), &[])).await,
+            (bad, "출력할 거래처원장을 선택하세요.".into())
+        );
+        assert_eq!(
+            error(&app, select(format!("{base}/print"), &["112:999999"])).await,
+            (
+                bad,
+                "선택한 거래처원장을 현재 검토에서 찾을 수 없습니다.".into()
+            )
+        );
+        assert_eq!(
+            error(&app, select(format!("{base}/detail"), &[RECENT, TRUNCATED])).await,
+            (bad, "한 거래처의 원장을 선택하세요.".into())
+        );
+        let request = Request::get(format!("{base}/workbook/other"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            error(&app, request).await,
+            (bad, "결과 엑셀 유형을 확인하세요.".into())
+        );
+        assert_eq!(
+            error(&app, select("/api/review/unknown/print".into(), &[RECENT]))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_only_the_most_recent_sessions() {
+        let app = App::default();
+        let mut ids = Vec::new();
+        for _ in 0..=MAX_SESSIONS {
+            ids.push(analyzed(&app).await["id"].as_str().unwrap().to_owned());
+        }
+        let status = |id: &str| {
+            let request = select(format!("/api/review/{id}/detail"), &[RECENT]);
+            let app = app.clone();
+            async move { send(&app, request).await.0 }
+        };
+        assert_eq!(status(&ids[0]).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(&ids[1]).await, StatusCode::OK);
+        assert_eq!(status(&ids[MAX_SESSIONS]).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn serves_the_interface() {
+        let app = App::default();
+        for (path, kind) in [
+            ("/", "text/html"),
+            ("/app.css", "text/css"),
+            ("/app.js", "text/javascript"),
+        ] {
+            let (status, response) =
+                send(&app, Request::get(path).body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+            assert!(content_type.starts_with(kind), "{path}: {content_type}");
+        }
+    }
+
+    #[test]
+    fn download_names_are_percent_encoded() {
+        assert_eq!(encoded_filename("a-b_c.xlsx"), "a-b_c.xlsx");
+        assert_eq!(encoded_filename("원장 1"), "%EC%9B%90%EC%9E%A5%201");
+        assert_eq!(encoded_filename("a\"b;c"), "a%22b%3Bc");
     }
 }
