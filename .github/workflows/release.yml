@@ -73,13 +73,6 @@ jobs:
         shell: bash
         run: |
           test -s dist/ledger-review-windows-x64.zip
-          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
-            if [[ "$draft" != true ]]; then
-              echo "Release is already published."
-              exit 0
-            fi
-          else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "거래처 원장 대조 $GITHUB_REF_NAME"
-          fi
+          # A release published on the GitHub website already exists; only the package is added.
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "거래처 원장 대조 $GITHUB_REF_NAME"
           gh release upload "$GITHUB_REF_NAME" dist/ledger-review-windows-x64.zip --clobber
-          gh release edit "$GITHUB_REF_NAME" --draft=false
