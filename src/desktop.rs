@@ -354,7 +354,9 @@ fn status(message: &str) {
             .append(true)
             .open(path)
     {
-        let _ = writeln!(file, "{message}");
+        // One write per line: requests are answered concurrently, and `writeln!` writes the
+        // text and the newline separately, so two lines could run together.
+        let _ = file.write_all(format!("{message}\n").as_bytes());
     }
 }
 
