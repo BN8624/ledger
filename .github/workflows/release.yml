@@ -34,7 +34,8 @@ jobs:
           $env:LEDGER_LARGE_FIXTURE = Join-Path $env:RUNNER_TEMP ledger-large
           python scripts/large-fixture.py $env:LEDGER_LARGE_FIXTURE
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable test --release --locked desktop::tests::large_ledger_through_webview -- --ignored --nocapture
+          # The engine test isolates review and export; the WebView2 test drives the whole window.
+          cargo +stable test --release --locked large_ -- --ignored --nocapture
       - name: Package
         shell: pwsh
         run: |

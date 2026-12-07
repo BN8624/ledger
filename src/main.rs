@@ -23,17 +23,23 @@ use model::{Category, PostingReference, ResultRow};
 use output::Report;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
 const MAX_FILE_MIB: usize = 64;
 const MAX_FILE: usize = MAX_FILE_MIB * 1024 * 1024;
-const MAX_SESSIONS: usize = 6;
+/// What to do when a ledger is over the limit. Old `.xls` files are uncompressed, and
+/// the review only needs the accounts being checked.
+const TOO_LARGE_HINT: &str =
+    ".xls 파일이면 엑셀에서 .xlsx로 다시 저장하거나, 점검할 계정만 골라 원장을 내려받으세요.";
 
+/// The current review. The window shows one review at a time and drops it as soon as
+/// new files come in, so only the latest is kept; a large ledger can hold several
+/// hundred MB.
 #[derive(Clone, Default)]
-struct App(Arc<Mutex<VecDeque<Session>>>);
+struct App(Arc<Mutex<Option<Session>>>);
 
 struct Session {
     id: String,
@@ -235,7 +241,7 @@ async fn read_upload(mut form: Multipart) -> Result<[Vec<u8>; 2]> {
             .context("엑셀 파일을 읽을 수 없습니다.")?;
         ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_FILE,
-            "엑셀 파일은 하나당 {MAX_FILE_MIB}MB 이하여야 합니다."
+            "엑셀 파일은 하나당 {MAX_FILE_MIB}MB 이하여야 합니다. {TOO_LARGE_HINT}"
         );
         files.push(bytes.to_vec());
     }
@@ -246,28 +252,29 @@ async fn read_upload(mut form: Multipart) -> Result<[Vec<u8>; 2]> {
 
 async fn analyze(State(app): State<App>, form: Multipart) -> Api<Response> {
     let files = read_upload(form).await.map_err(ApiError::bad)?;
-    let report = tokio::task::spawn_blocking(move || import::parse(files).map(Report::from))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(|e| ApiError::bad(format_args!("{e:#}")))?;
+    // Free the previous review before reading the next one so two never share memory.
+    let previous = app.0.lock().map_err(ApiError::internal)?.take();
+    let report = tokio::task::spawn_blocking(move || {
+        drop(previous);
+        import::parse(files).map(Report::from)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad(format_args!("{e:#}")))?;
     let id = Uuid::new_v4().simple().to_string();
     let response = show_report(&id, &report);
-    let mut sessions = app.0.lock().map_err(ApiError::internal)?;
-    sessions.push_back(Session {
+    *app.0.lock().map_err(ApiError::internal)? = Some(Session {
         id,
         report: Arc::new(report),
     });
-    if sessions.len() > MAX_SESSIONS {
-        sessions.pop_front();
-    }
     Ok(response)
 }
 
 fn find_report(app: &App, id: &str) -> Api<Arc<Report>> {
-    let sessions = app.0.lock().map_err(ApiError::internal)?;
-    sessions
-        .iter()
-        .find(|s| s.id == id)
+    let session = app.0.lock().map_err(ApiError::internal)?;
+    session
+        .as_ref()
+        .filter(|s| s.id == id)
         .map(|s| Arc::clone(&s.report))
         .ok_or_else(|| {
             ApiError(
@@ -381,7 +388,8 @@ async fn ledger_detail(
 async fn index() -> Html<String> {
     Html(
         include_str!("../web/index.html")
-            .replace("__LEDGER_MAX_FILE_BYTES__", &MAX_FILE.to_string()),
+            .replace("__LEDGER_MAX_FILE_BYTES__", &MAX_FILE.to_string())
+            .replace("__LEDGER_TOO_LARGE_HINT__", TOO_LARGE_HINT),
     )
 }
 
@@ -657,15 +665,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keeps_only_the_most_recent_sessions() {
+    async fn keeps_only_the_latest_review() {
         let app = App::default();
-        let mut ids = Vec::new();
-        for _ in 0..=MAX_SESSIONS {
-            ids.push(analyzed(&app).await["id"].as_str().unwrap().to_owned());
-        }
-        assert!(find_report(&app, &ids[0]).is_err());
-        assert!(find_report(&app, &ids[1]).is_ok());
-        assert!(find_report(&app, &ids[MAX_SESSIONS]).is_ok());
+        let first = analyzed(&app).await["id"].as_str().unwrap().to_owned();
+        let second = analyzed(&app).await["id"].as_str().unwrap().to_owned();
+        assert!(find_report(&app, &first).is_err());
+        assert!(find_report(&app, &second).is_ok());
+
+        // New files replace the review on screen, so a failed upload still frees it.
+        let [ledger, _] = fixture::books("검증 거래처").unwrap();
+        let (status, _) = send(&app, upload(&[&ledger, &ledger])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(find_report(&app, &second).is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_files_get_a_way_forward() {
+        let app = App::default();
+        let [ledger, _] = fixture::books("검증 거래처").unwrap();
+        let oversized = vec![0; MAX_FILE + 1];
+        let (status, message) = error(&app, upload(&[&ledger, &oversized])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            message,
+            format!("엑셀 파일은 하나당 64MB 이하여야 합니다. {TOO_LARGE_HINT}")
+        );
+
+        let request = Request::get("ledger://localhost/")
+            .body(Body::empty())
+            .unwrap();
+        let response = router(app).oneshot(request).await.unwrap();
+        let html = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains(&format!("content=\"{MAX_FILE}\"")));
+        assert!(html.contains(&format!("content=\"{TOO_LARGE_HINT}\"")));
+        assert!(!html.contains("__LEDGER_"));
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ const $ = (id) => document.getElementById(id);
 const categories = ['마감월 발생분', '두 달 뒤 정산', '기초이월 그대로', '이상거래'];
 const formatMoney = new Intl.NumberFormat('ko-KR');
 const maxFileBytes = Number(document.querySelector('meta[name="ledger-max-file-bytes"]').content);
+const tooLargeHint = document.querySelector('meta[name="ledger-too-large-hint"]').content;
 const state = { report: null, view: 'typed', visible: [], selected: new Set(), vendorRows: [] };
 let notificationTimer;
 let files = [];
@@ -55,7 +56,7 @@ function takeFiles(incoming) {
   }
   const oversized = incoming.find((file) => file.size > maxFileBytes);
   if (oversized) {
-    showError(`${oversized.name}의 용량이 파일당 ${maxFileBytes / 1048576}MB를 초과합니다.`);
+    showError(`${oversized.name}의 용량이 파일당 ${maxFileBytes / 1048576}MB를 초과합니다. ${tooLargeHint}`);
     return;
   }
   const wasShowingResults = state.report !== null;
