@@ -19,8 +19,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use model::{Category, PostingReference, ResultRow};
-use output::Report;
+use model::{PostingReference, ResultRow};
+use output::{Audit, Report};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -308,20 +308,24 @@ fn selected<'a>(report: &'a Report, selection: &Selection) -> Api<Vec<&'a Result
 }
 
 fn audit_xlsx(report: &Report, group: &str) -> Api<(Vec<u8>, String)> {
-    let (anomaly, label) = match group {
-        "typed" => (false, "유형별 거래처원장"),
-        "anomaly" => (true, "이상거래 거래처원장"),
+    let audit = match group {
+        "typed" => Audit::Typed,
+        "anomaly" => Audit::Anomaly,
         _ => return Err(ApiError::bad("결과 엑셀 유형을 확인하세요.")),
     };
     let rows: Vec<_> = report
         .rows
         .iter()
-        .filter(|r| (r.category == Category::Review) == anomaly)
+        .filter(|r| audit.includes(r.category))
         .collect();
-    let bytes = output::excel(report, &rows, Some(label)).map_err(ApiError::internal)?;
+    let bytes = output::excel(report, &rows, Some(audit)).map_err(ApiError::internal)?;
     Ok((
         bytes,
-        format!("{label}_{}.xlsx", report.period.end.format("%Y-%m")),
+        format!(
+            "{}_{}.xlsx",
+            audit.label(),
+            report.period.end.format("%Y-%m")
+        ),
     ))
 }
 
@@ -579,11 +583,23 @@ mod tests {
         let (_, name) = ledger_xlsx(&report, &selection(&[RECENT, OPENING])).unwrap();
         assert_eq!(name, "선택_거래처원장_2026-11.xlsx");
 
+        // Each review workbook holds only its own group's vendor ledgers.
+        let sheets = |bytes: Vec<u8>| {
+            use calamine::Reader;
+            calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
+                .unwrap()
+                .sheet_names()
+        };
         let (bytes, name) = audit_xlsx(&report, "typed").unwrap();
-        assert!(bytes.starts_with(b"PK"));
         assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
-        let (_, name) = audit_xlsx(&report, "anomaly").unwrap();
+        let typed = sheets(bytes);
+        assert!(typed.contains(&"000789 112 검증 거래처".into()));
+        assert!(!typed.contains(&"000456 112 절사 거래처".into()));
+        let (bytes, name) = audit_xlsx(&report, "anomaly").unwrap();
         assert_eq!(name, "이상거래 거래처원장_2026-11.xlsx");
+        let anomaly = sheets(bytes);
+        assert!(anomaly.contains(&"000456 112 절사 거래처".into()));
+        assert!(!anomaly.contains(&"000789 112 검증 거래처".into()));
 
         let html = print_page(&report, &selection(&[RECENT])).unwrap();
         assert!(html.contains("[000789] 검증 거래처"));

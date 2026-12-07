@@ -551,11 +551,10 @@ struct LedgerReading {
 
 fn read_ledger(
     book: &RawBook,
+    sections: Vec<Section>,
     period: &Period,
     mut openings: OpeningAccounts,
-    magnitude: &mut u64,
 ) -> Result<LedgerReading> {
-    let sections = scan_sections(book, period.start.year(), magnitude)?;
     let labels = section_labels(&sections, &openings, book)?;
     let mut balances = Balances::new();
     let mut all_vendors = Vec::new();
@@ -689,11 +688,11 @@ fn file_role(book: &RawBook) -> Option<FileRole> {
     }
 }
 
-fn infer_period(ledger: &RawBook, openings: &RawBook) -> Result<Period> {
-    let declared = declared_period(ledger);
-    let year = opening_year(openings)
-        .or_else(|| declared.map(|(start, _)| start.year()))
-        .context("초기이월과 원장에서 검토 연도를 읽을 수 없습니다.")?;
+fn closing_period(
+    declared: Option<(NaiveDate, NaiveDate)>,
+    year: i32,
+    sections: &[Section],
+) -> Result<Period> {
     let annual_end = NaiveDate::from_ymd_opt(year, 12, 31).context("검토 연도를 확인하세요.")?;
 
     // A shorter report explicitly selects a cutoff, including months with no activity.
@@ -701,27 +700,16 @@ fn infer_period(ledger: &RawBook, openings: &RawBook) -> Result<Period> {
     let declared_end = declared
         .map(|(_, end)| end)
         .filter(|end| end.year() == year);
-    let exact_period = declared_end.filter(|&end| end < annual_end);
-    let basis = if let Some(end) = exact_period {
-        end
-    } else {
-        let mut latest = None;
-        for sheet in ledger {
-            let mut columns = None;
-            for row in &sheet.rows {
-                if let Some(header) = Columns::from_header(row) {
-                    columns = Some(header);
-                } else if let Some(cols) = columns
-                    && let Some(day) = date(&row[cols.date], year)
-                    && day.year() == year
-                {
-                    latest = latest.max(Some(day));
-                }
-            }
-        }
-        latest
+    let basis = match declared_end {
+        Some(end) if end < annual_end => end,
+        _ => sections
+            .iter()
+            .flat_map(|section| &section.transactions)
+            .map(|post| post.transaction.date)
+            .filter(|day| day.year() == year)
+            .max()
             .or(declared_end)
-            .context("계정별 원장에서 마감월을 읽을 수 없습니다.")?
+            .context("계정별 원장에서 마감월을 읽을 수 없습니다.")?,
     };
     Period::through_month_of(basis)
 }
@@ -735,7 +723,17 @@ pub fn parse(files: [Vec<u8>; 2]) -> Result<Input> {
         (Some(FileRole::Openings), Some(FileRole::Ledger)) => (second, first),
         _ => bail!("거래처별 초기이월과 계정별 원장을 하나씩 넣으세요."),
     };
-    let period = infer_period(&ledger, &openings)?;
+    let declared = declared_period(&ledger);
+    let year = opening_year(&openings)
+        .or_else(|| declared.map(|(start, _)| start.year()))
+        .context("초기이월과 원장에서 검토 연도를 읽을 수 없습니다.")?;
+    if let Some((start, _)) = declared {
+        ensure!(
+            start.year() == year,
+            "초기이월 연도({year}년)와 계정별 원장 연도({}년)가 다릅니다.",
+            start.year()
+        );
+    }
     let company_name = company(&ledger)
         .or_else(|| company(&openings))
         .context("회사명을 찾을 수 없습니다.")?;
@@ -745,24 +743,12 @@ pub fn parse(files: [Vec<u8>; 2]) -> Result<Input> {
             "두 입력 파일의 회사명이 다릅니다."
         );
     }
-    let declared = declared_period(&ledger);
-    let year = period.start.year();
-    if let Some(open_year) = opening_year(&openings) {
-        ensure!(
-            open_year == year,
-            "초기이월 연도({open_year}년)와 검토 연도({year}년)가 다릅니다."
-        );
-    }
-    if let Some((start, _)) = declared {
-        ensure!(
-            start.year() == year,
-            "계정별 원장 시작 연도와 검토 연도가 다릅니다."
-        );
-    }
 
     let mut magnitude = 0;
     let opening_accounts = opening_balance(&openings, &mut magnitude)?;
-    let reading = read_ledger(&ledger, &period, opening_accounts, &mut magnitude)?;
+    let sections = scan_sections(&ledger, year, &mut magnitude)?;
+    let period = closing_period(declared, year, &sections)?;
+    let reading = read_ledger(&ledger, sections, &period, opening_accounts)?;
     let mut coverage = Vec::new();
     match declared {
         Some((start, end)) if start > period.start || end < period.end => {
@@ -865,6 +851,21 @@ mod tests {
             .find(|row| row.vendor.account.key() == "987")
             .unwrap();
         assert_eq!(supplier.balance, 230);
+        Ok(())
+    }
+
+    #[test]
+    fn names_both_years_when_the_files_disagree() -> Result<()> {
+        let [ledger, _] = crate::fixture::books("검증 거래처")?;
+        let mut openings = Workbook::new();
+        let sheet = openings.add_worksheet();
+        sheet.write_string(0, 0, "년도 : 2025년")?;
+        sheet.write_row(1, 0, ["코드", "거래처명", "코드", "계정과목", "금액"])?;
+        let error = parse([ledger, openings.save_to_buffer()?]).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "초기이월 연도(2025년)와 계정별 원장 연도(2026년)가 다릅니다."
+        );
         Ok(())
     }
 

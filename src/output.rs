@@ -365,10 +365,30 @@ fn workbook_sheet(wb: &mut Workbook, named: &str, raw: &RawSheet) -> Result<()> 
     Ok(())
 }
 
+/// Which review workbook to build: the typed balances or the anomalies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Audit {
+    Typed,
+    Anomaly,
+}
+
+impl Audit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Typed => "유형별 거래처원장",
+            Self::Anomaly => "이상거래 거래처원장",
+        }
+    }
+
+    pub fn includes(self, category: Category) -> bool {
+        (category == Category::Review) == (self == Self::Anomaly)
+    }
+}
+
 fn workbook_summary(
     ws: &mut Worksheet,
     report: &Report,
-    scope: &str,
+    audit: Audit,
     chosen: &[&ResultRow],
     names: &[String],
     raw_ledger: &[String],
@@ -391,7 +411,7 @@ fn workbook_summary(
     {
         ws.set_column_width(i as u16, width)?;
     }
-    ws.merge_range(0, 0, 0, 9, scope, &title)?;
+    ws.merge_range(0, 0, 0, 9, audit.label(), &title)?;
     ws.merge_range(
         1,
         0,
@@ -417,7 +437,7 @@ fn workbook_summary(
     if let Some(name) = raw_openings.first() {
         ws.write_url(top, 3, local_url(name, "A1", "원본 초기이월 보기"))?;
     }
-    if scope == "이상거래 거래처원장" && !report.unassigned.is_empty() {
+    if audit == Audit::Anomaly && !report.unassigned.is_empty() {
         let caption = format!("코드 없는 전표 {}건", report.unassigned.len());
         ws.write_url(top, 6, local_url("코드_없는_전표", "A1", &caption))?;
     }
@@ -429,7 +449,7 @@ fn workbook_summary(
     top += 2;
     let categories: Vec<_> = Category::ALL
         .into_iter()
-        .filter(|&category| (category == Category::Review) == (scope == "이상거래 거래처원장"))
+        .filter(|&category| audit.includes(category))
         .collect();
     let labels = std::iter::once("계정과목")
         .chain(categories.iter().map(|c| c.name()))
@@ -706,7 +726,7 @@ fn truncations_sheet(
     Ok(())
 }
 
-pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Result<Vec<u8>> {
+pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<Audit>) -> Result<Vec<u8>> {
     let mut workbook = Workbook::new();
     let mut used: BTreeSet<String> = [
         "요약".into(),
@@ -761,11 +781,11 @@ pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Res
         })
         .collect();
 
-    if let Some(scope) = audit {
+    if let Some(audit) = audit {
         workbook_summary(
             workbook.add_worksheet().set_name("요약")?,
             report,
-            scope,
+            audit,
             chosen,
             &names,
             &raw_ledger,
@@ -783,7 +803,7 @@ pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<&str>) -> Res
         )?;
     }
     if audit.is_some() {
-        if audit == Some("이상거래 거래처원장") && !report.unassigned.is_empty() {
+        if audit == Some(Audit::Anomaly) && !report.unassigned.is_empty() {
             unassigned_sheet(&mut workbook, report, &raw_ledger)?;
         }
         evidence_sheet(&mut workbook, chosen, &raw_ledger, &raw_openings)?;
@@ -993,7 +1013,7 @@ mod tests {
     fn anomaly_workbook_adds_codeless_postings_and_truncations() -> anyhow::Result<()> {
         let report = report("검증 거래처")?;
         let chosen = rows(&report, &[TRUNCATED]);
-        let mut book = open(excel(&report, &chosen, Some("이상거래 거래처원장"))?)?;
+        let mut book = open(excel(&report, &chosen, Some(Audit::Anomaly))?)?;
         assert_eq!(
             book.sheet_names(),
             [
@@ -1054,7 +1074,7 @@ mod tests {
             .iter()
             .filter(|row| row.category != Category::Review)
             .collect();
-        let mut book = open(excel(&report, &chosen, Some("유형별 거래처원장"))?)?;
+        let mut book = open(excel(&report, &chosen, Some(Audit::Typed))?)?;
         assert_eq!(
             book.sheet_names(),
             [
