@@ -195,6 +195,7 @@ function showResults() {
   document.querySelector('[data-view="typed"] span').textContent = counts[0] + counts[1] + counts[2];
   document.querySelector('[data-view="anomaly"] span').textContent = counts[3];
   $('truncation-count').textContent = `${report.rows.reduce((count, row) => count + row.truncations.length, 0)}건`;
+  for (const id of ['all-print', 'all-excel']) $(id).disabled = report.rows.length === 0;
   drawRows();
 }
 
@@ -432,3 +433,7 @@ act('batch-print', () => printLedgers(chosenKeys()));
 act('batch-excel', () => saveChosen(chosenKeys()));
 act('vendor-print', () => printLedgers(state.vendorRows.map((row) => row.key)));
 act('vendor-excel', () => saveChosen(state.vendorRows.map((row) => row.key)));
+// Every vendor with a balance, typed rows first and then anomalies, whatever tab is open.
+const everyKey = () => state.report.rows.map((row) => row.key);
+act('all-print', () => printLedgers(everyKey()));
+act('all-excel', () => saveChosen(everyKey()));

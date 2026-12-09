@@ -348,6 +348,8 @@ fn ledger_xlsx(report: &Report, selection: &Selection) -> Api<(Vec<u8>, String)>
             })
             .collect();
         format!("{}_{}_거래처원장", first.code, vendor)
+    } else if chosen.len() == report.rows.len() {
+        "전체_거래처원장".into()
     } else {
         "선택_거래처원장".into()
     };
@@ -584,12 +586,6 @@ mod tests {
         assert_eq!(name, "선택_거래처원장_2026-11.xlsx");
 
         // Each review workbook holds only its own group's vendor ledgers.
-        let sheets = |bytes: Vec<u8>| {
-            use calamine::Reader;
-            calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
-                .unwrap()
-                .sheet_names()
-        };
         let (bytes, name) = audit_xlsx(&report, "typed").unwrap();
         assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
         let typed = sheets(bytes);
@@ -603,6 +599,41 @@ mod tests {
 
         let html = print_page(&report, &selection(&[RECENT])).unwrap();
         assert!(html.contains("[000789] 검증 거래처"));
+    }
+
+    fn sheets(bytes: Vec<u8>) -> Vec<String> {
+        use calamine::Reader;
+        calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes))
+            .unwrap()
+            .sheet_names()
+    }
+
+    #[tokio::test]
+    async fn saves_and_prints_typed_and_anomaly_ledgers_together() {
+        let app = App::default();
+        let report = analyzed(&app).await;
+        let report = find_report(&app, report["id"].as_str().unwrap()).unwrap();
+        // The window sends every listed vendor: typed rows first, then anomalies.
+        let every = selection(&[RECENT, OPENING, TRUNCATED]);
+
+        let (bytes, name) = ledger_xlsx(&report, &every).unwrap();
+        assert_eq!(name, "전체_거래처원장_2026-11.xlsx");
+        assert_eq!(
+            sheets(bytes),
+            [
+                "000789 112 검증 거래처",
+                "000123 108 이월 거래처",
+                "000456 112 절사 거래처",
+            ]
+        );
+        let html = print_page(&report, &every).unwrap();
+        for vendor in [
+            "[000789] 검증 거래처",
+            "[000123] 이월 거래처",
+            "[000456] 절사 거래처",
+        ] {
+            assert!(html.contains(vendor), "{vendor}");
+        }
     }
 
     #[tokio::test]
