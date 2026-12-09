@@ -1,4 +1,4 @@
-use super::{ApiError, App, Selection, audit_xlsx, find_report, ledger_xlsx, print_page, router};
+use super::{ApiError, App, Selection, find_report, ledger_xlsx, print_page, router};
 use anyhow::{Context, Result};
 use axum::{
     Router,
@@ -57,7 +57,6 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Action {
-    SaveAudit { group: String },
     SaveLedgers { keys: Vec<String> },
     Print { keys: Vec<String> },
 }
@@ -229,10 +228,6 @@ async fn preview_page(State(preview): State<Preview>, Path(token): Path<String>)
 fn prepare(app: &App, request: Request) -> Result<Prepared, ApiError> {
     let report = find_report(app, &request.id)?;
     match request.action {
-        Action::SaveAudit { group } => {
-            let (bytes, name) = audit_xlsx(&report, &group)?;
-            Ok(Prepared::Save(bytes, name))
-        }
         Action::SaveLedgers { keys } => {
             let (bytes, name) = ledger_xlsx(&report, &Selection { keys })?;
             Ok(Prepared::Save(bytes, name))
@@ -539,7 +534,7 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::{LARGE_NAME, check_large_export, large_books};
+    use crate::fixture::{LARGE_EXPORT, LARGE_NAME, check_large_export, large_books};
     use anyhow::ensure;
     use axum::body::Bytes;
     use std::time::{Duration, Instant};
@@ -608,9 +603,9 @@ mod tests {
                         "#)?;
                     }
                     Event::UserEvent(DesktopEvent::Screen(Screen::Results)) => {
-                        stage = "export the review workbook";
+                        stage = "export every ledger";
                         resize_for_screen(&window, Screen::Results);
-                        webview.evaluate_script(r#"document.querySelector('[data-audit="typed"]').click();"#)?;
+                        webview.evaluate_script("document.getElementById('all-excel').click();")?;
                     }
                     Event::UserEvent(DesktopEvent::Request(request)) => {
                         let worker = bridge.clone();
@@ -621,7 +616,7 @@ mod tests {
                         });
                     }
                     Event::UserEvent(DesktopEvent::Prepared(id, Ok(Prepared::Save(bytes, name)))) => {
-                        assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
+                        assert_eq!(name, LARGE_EXPORT);
                         write_xlsx(exported.clone(), &bytes)?;
                         reply(&webview, id, None, true);
                         stage = "open the print preview";
@@ -662,7 +657,7 @@ mod tests {
         ensure!(result.context("Windows event loop exited before the check finished")??);
         check_large_export(std::fs::read(exported)?)?;
         println!(
-            "WebView2 reviewed the large ledger, saved the audit workbook, and rendered the print preview."
+            "WebView2 reviewed the large ledger, saved every ledger, and rendered the print preview."
         );
         Ok(())
     }

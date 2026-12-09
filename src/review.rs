@@ -19,7 +19,6 @@ struct Item {
     amount: i64,
     left: i64,
     settlement_months: BTreeSet<i32>,
-    notes: Vec<String>,
     difference_pair: Option<usize>,
     uncertain: bool,
 }
@@ -40,7 +39,6 @@ impl Item {
             amount,
             left: amount,
             settlement_months: BTreeSet::new(),
-            notes: vec![],
             difference_pair: None,
             uncertain: false,
         }
@@ -54,37 +52,6 @@ impl Item {
         PostingReference {
             source: self.source,
             date: self.date,
-        }
-    }
-
-    fn reference(&self) -> String {
-        let book = if self.kind == Kind::Opening {
-            "초기이월"
-        } else {
-            "원장"
-        };
-        format!("{} {}행", book, self.source.row)
-    }
-
-    fn evidence(&self) -> Evidence {
-        Evidence {
-            source: self.source,
-            opening: self.kind == Kind::Opening,
-            date: self.date,
-            memo: self.memo.clone(),
-            amount: self.amount,
-            remaining: self.left,
-            note: if self.notes.is_empty() {
-                match self.kind {
-                    Kind::Opening => "기초이월 남음",
-                    Kind::Charge => "발생 잔액",
-                    Kind::Settlement => "정산 대상 확인",
-                    _ => "취소 원거래 확인",
-                }
-                .to_owned()
-            } else {
-                self.notes.join(" / ")
-            },
         }
     }
 }
@@ -124,16 +91,12 @@ fn postings(vendor: &Vendor) -> Vec<Item> {
     items
 }
 
-fn pair(items: &mut [Item], a: usize, b: usize, quantity: i64, reason: &str) {
+fn pair(items: &mut [Item], a: usize, b: usize, quantity: i64) {
     let delta = items[a].left.signum() * quantity;
     debug_assert_eq!(items[b].left.signum(), -items[a].left.signum());
     debug_assert!(quantity <= items[a].left.abs() && quantity <= items[b].left.abs());
-    let a_ref = items[a].reference();
-    let b_ref = items[b].reference();
     items[a].left -= delta;
     items[b].left += delta;
-    items[a].notes.push(format!("{reason} · {b_ref}"));
-    items[b].notes.push(format!("{reason} · {a_ref}"));
     if items[a].kind == Kind::Charge && items[b].kind == Kind::Settlement {
         let month = items[b].month().unwrap();
         items[a].settlement_months.insert(month);
@@ -177,7 +140,7 @@ fn match_cancellations(items: &mut [Item]) {
                 && description_key(&items[*j].memo) == normalized
         }) {
             let quantity = items[i].left.abs();
-            pair(items, j, i, quantity, "취소 대응");
+            pair(items, j, i, quantity);
         }
     }
 }
@@ -203,7 +166,7 @@ fn match_amounts(items: &mut [Item], charges: &[usize], settlements: &[usize]) {
                 }
             }
             let quantity = items[i].left;
-            pair(items, i, s, quantity, "동일액 정산");
+            pair(items, i, s, quantity);
         }
     }
 }
@@ -245,7 +208,7 @@ fn match_opening_batch(items: &mut [Item], charges: &[usize], settlements: &[usi
     if let [group] = eligible.as_slice() {
         for &s in group.iter() {
             let amount = -items[s].left;
-            pair(items, opening, s, amount, "기초이월 묶음 정산");
+            pair(items, opening, s, amount);
         }
     }
 }
@@ -270,17 +233,9 @@ fn match_months(items: &mut [Item], charges: &[usize], settlements: &[usize]) {
             for &i in issue_group {
                 items[i].left = 0;
                 items[i].settlement_months.insert(*paid_month);
-                items[i].notes.push(format!(
-                    "{}월 묶음 정산 · 합계 {amount}원",
-                    paid_month % 12 + 1
-                ));
             }
             for &s in paid_group.iter() {
                 items[s].left = 0;
-                items[s].notes.push(format!(
-                    "{}월 발생분 묶음 정산 · 합계 {amount}원",
-                    issue_month % 12 + 1
-                ));
             }
         }
     }
@@ -290,7 +245,7 @@ fn match_truncations(
     items: &mut [Item],
     charges: &[usize],
     settlements: &[usize],
-) -> Vec<(Vec<usize>, usize, Truncation)> {
+) -> Vec<(Vec<usize>, Truncation)> {
     let eligible: Vec<_> = charges
         .iter()
         .copied()
@@ -365,10 +320,10 @@ fn match_truncations(
         for &charge in group {
             let amount = items[charge].left.min(-items[payment].left);
             if amount > 0 {
-                pair(items, charge, payment, amount, "천 원 미만 절사 차액 확인");
+                pair(items, charge, payment, amount);
             }
         }
-        matched.push((group.clone(), payment, truncation));
+        matched.push((group.clone(), truncation));
     }
     matched
 }
@@ -415,7 +370,7 @@ fn match_single_difference(items: &mut [Item], charges: &[usize], settlements: &
         && items[*i].date <= items[*s].date
     {
         let amount = items[*i].left.min(-items[*s].left);
-        pair(items, *i, *s, amount, "정산액 차이");
+        pair(items, *i, *s, amount);
         items[*i].difference_pair = Some(*s);
         items[*s].difference_pair = Some(*i);
     }
@@ -535,7 +490,7 @@ pub fn review(vendor: Vendor, end: NaiveDate) -> Option<ResultRow> {
     match_single_difference(&mut items, &charges, &settlements);
     let truncations: Vec<_> = truncations
         .into_iter()
-        .filter(|(group, _, entry)| sum(&items, group) == entry.difference())
+        .filter(|(group, entry)| sum(&items, group) == entry.difference())
         .collect();
 
     let remaining: BTreeSet<_> = (0..items.len()).filter(|&i| items[i].left != 0).collect();
@@ -561,27 +516,13 @@ pub fn review(vendor: Vendor, end: NaiveDate) -> Option<ResultRow> {
         buckets[bucket] += i.left;
     }
     debug_assert_eq!(buckets.iter().sum::<i64>(), balance);
-    let evidence = remaining
-        .iter()
-        .copied()
-        .chain(remaining.iter().filter_map(|&i| items[i].difference_pair))
-        .chain(
-            truncations
-                .iter()
-                .flat_map(|(group, payment, _)| group.iter().copied().chain([*payment])),
-        )
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|i| items[i].evidence())
-        .collect();
     Some(ResultRow {
         vendor,
         category,
         balance,
         buckets,
         reason,
-        evidence,
-        truncations: truncations.into_iter().map(|(_, _, entry)| entry).collect(),
+        truncations: truncations.into_iter().map(|(_, entry)| entry).collect(),
     })
 }
 
@@ -705,13 +646,13 @@ mod tests {
         assert_eq!(result.category, Category::Review);
         assert_eq!(result.buckets, [0, 100, 0, 0]);
         assert_eq!(
-            result
-                .evidence
-                .iter()
-                .map(|e| (e.source.row, e.remaining))
-                .collect::<Vec<_>>(),
-            [(8, 100), (9, 0)]
+            result.reason,
+            "절사 차액 확인 · 마감월 이전 발생분이 남았습니다."
         );
+        let [truncation] = result.truncations.as_slice() else {
+            panic!("expected the June charge to be a truncated payment");
+        };
+        assert_eq!(truncation.difference(), 100);
     }
 
     #[test]

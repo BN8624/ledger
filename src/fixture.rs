@@ -12,6 +12,8 @@ pub const TRUNCATED: &str = "112:000456";
 pub const OPENING: &str = "108:000123";
 pub const LARGE_NAME: &str = "마감월 검증 거래처";
 pub const LARGE_BALANCE: i64 = 125_000;
+/// The only vendor with a balance, so the full export is named after it.
+pub const LARGE_EXPORT: &str = "001001_마감월 검증 거래처_거래처원장_2026-11.xlsx";
 
 pub fn large_books() -> anyhow::Result<[Vec<u8>; 2]> {
     let folder = std::path::PathBuf::from(
@@ -28,8 +30,6 @@ pub fn check_large_export(bytes: Vec<u8>) -> anyhow::Result<()> {
     use calamine::{Reader, open_workbook_auto_from_rs};
 
     let mut workbook = open_workbook_auto_from_rs(std::io::Cursor::new(bytes))?;
-    let names = workbook.sheet_names();
-    assert!(names.iter().any(|name| name == "원본원장"));
     let vendor = format!("001001 108 {LARGE_NAME}");
     let sheet = workbook.worksheet_range(&vendor)?;
     assert_eq!(

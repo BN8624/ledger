@@ -16,11 +16,10 @@ fn raw_book(bytes: Vec<u8>, label: &str) -> Result<RawBook> {
             let range = book
                 .worksheet_range(&name)
                 .with_context(|| format!("{label}의 {name} 탭을 읽을 수 없습니다."))?;
-            let (row, col) = range.start().unwrap_or((0, 0));
+            let (row, _) = range.start().unwrap_or((0, 0));
             Ok(RawSheet {
                 name,
                 row_offset: row as usize,
-                col_offset: col as usize,
                 rows: range.rows().map(|row| row.to_vec()).collect(),
             })
         })

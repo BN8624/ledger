@@ -1,10 +1,8 @@
-use crate::import::cell_text;
 use crate::model::*;
 use crate::review::review;
 use anyhow::Result;
-use calamine::Data;
 use chrono::NaiveDate;
-use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Url, Workbook, Worksheet};
+use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook, Worksheet};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -18,8 +16,9 @@ pub struct Report {
     pub rows: Vec<ResultRow>,
     pub unassigned: Vec<Unassigned>,
     pub zero: usize,
-    ledger: RawBook,
-    openings: RawBook,
+    /// Sheet names of the two input files, for pointing at source rows.
+    ledger_sheets: Vec<String>,
+    opening_sheets: Vec<String>,
 }
 
 impl From<Input> for Report {
@@ -45,24 +44,28 @@ impl From<Input> for Report {
             zero: count - rows.len(),
             rows,
             unassigned: input.unassigned,
-            ledger: input.ledger,
-            openings: input.openings,
+            ledger_sheets: sheet_names(input.ledger),
+            opening_sheets: sheet_names(input.openings),
         }
     }
 }
 
+fn sheet_names(book: RawBook) -> Vec<String> {
+    book.into_iter().map(|sheet| sheet.name).collect()
+}
+
 impl Report {
     pub fn source_sheet_name(&self, source: Location) -> &str {
-        &self.ledger[source.sheet].name
+        &self.ledger_sheets[source.sheet]
     }
 
     pub fn source_sheet(&self, entry: &PostingReference) -> &str {
-        let source = if entry.date.is_some() {
-            &self.ledger
+        let sheets = if entry.date.is_some() {
+            &self.ledger_sheets
         } else {
-            &self.openings
+            &self.opening_sheets
         };
-        &source[entry.source.sheet].name
+        &sheets[entry.source.sheet]
     }
 }
 
@@ -150,7 +153,6 @@ pub(crate) fn ledger_lines(vendor: &Vendor) -> Vec<Line<'_>> {
 const HEADERS: [&str; 5] = ["날짜", "적요", "차변", "대변", "잔액"];
 const MONEY: &str = "#,##0;[Red]-#,##0;0";
 const GRAY: u32 = 0xD4D4D4;
-const INK: u32 = 0x173232;
 
 fn sheet_name(raw: &str, used: &mut BTreeSet<String>) -> String {
     let clean: String = raw
@@ -187,16 +189,7 @@ fn sheet_name(raw: &str, used: &mut BTreeSet<String>) -> String {
     unreachable!()
 }
 
-fn local_url(sheet: &str, cell: &str, text: &str) -> Url {
-    Url::new(format!("internal:'{}'!{cell}", sheet.replace('\'', "''"))).set_text(text)
-}
-
-fn ledger_sheet(
-    ws: &mut Worksheet,
-    report: &Report,
-    row: &ResultRow,
-    raw: Option<(&[String], &[String])>,
-) -> Result<()> {
+fn ledger_sheet(ws: &mut Worksheet, report: &Report, row: &ResultRow) -> Result<()> {
     let vendor = &row.vendor;
     let title = Format::new()
         .set_font_name("돋움체")
@@ -296,21 +289,6 @@ fn ledger_sheet(
             ws.write_number_with_format(target, 4, value as f64, &number)?;
         }
     }
-    if let Some((_, openings)) = raw {
-        ws.set_column_width(6, 24)?;
-        ws.write_url(0, 6, local_url("요약", "A1", "← 요약"))?;
-        if let Some(source) = vendor.opening_source {
-            ws.write_url(
-                2,
-                6,
-                local_url(
-                    &openings[source.sheet],
-                    &format!("A{}", source.row),
-                    "원본 초기이월",
-                ),
-            )?;
-        }
-    }
     ws.set_freeze_panes(9, 0)?;
     ws.set_paper_size(9);
     ws.set_portrait();
@@ -321,503 +299,15 @@ fn ledger_sheet(
     Ok(())
 }
 
-fn workbook_sheet(wb: &mut Workbook, named: &str, raw: &RawSheet) -> Result<()> {
-    let ws = wb.add_worksheet();
-    ws.set_name(named)?;
-    let width = [14., 42., 16., 36., 18., 18., 18.];
-    for (i, size) in width
-        .iter()
-        .enumerate()
-        .take(raw.rows.first().map_or(0, Vec::len))
-    {
-        ws.set_column_width((i + raw.col_offset) as u16, *size)?;
-    }
-    let signed = Format::new().set_num_format(MONEY);
-    let date = Format::new().set_num_format("yyyy-mm-dd hh:mm");
-    for (i, row) in raw.rows.iter().enumerate() {
-        let target_row = (i + raw.row_offset) as u32;
-        for (j, cell) in row.iter().enumerate() {
-            let col = (j + raw.col_offset) as u16;
-            match cell {
-                Data::Empty => {}
-                Data::String(text) if text.is_empty() => {}
-                Data::String(text) => {
-                    ws.write_string(target_row, col, text)?;
-                }
-                Data::Int(n) => {
-                    ws.write_number_with_format(target_row, col, *n as f64, &signed)?;
-                }
-                Data::Float(n) => {
-                    ws.write_number_with_format(target_row, col, *n, &signed)?;
-                }
-                Data::Bool(b) => {
-                    ws.write_boolean(target_row, col, *b)?;
-                }
-                Data::DateTime(dt) => {
-                    ws.write_number_with_format(target_row, col, dt.as_f64(), &date)?;
-                }
-                other => {
-                    ws.write_string(target_row, col, cell_text(other))?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Which review workbook to build: the typed balances or the anomalies.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Audit {
-    Typed,
-    Anomaly,
-}
-
-impl Audit {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Typed => "유형별 거래처원장",
-            Self::Anomaly => "이상거래 거래처원장",
-        }
-    }
-
-    pub fn includes(self, category: Category) -> bool {
-        (category == Category::Review) == (self == Self::Anomaly)
-    }
-}
-
-fn workbook_summary(
-    ws: &mut Worksheet,
-    report: &Report,
-    audit: Audit,
-    chosen: &[&ResultRow],
-    names: &[String],
-    raw_ledger: &[String],
-    raw_openings: &[String],
-) -> Result<()> {
-    let title = Format::new()
-        .set_font_size(18)
-        .set_bold()
-        .set_font_color(Color::RGB(INK));
-    let header = Format::new()
-        .set_bold()
-        .set_font_color(Color::White)
-        .set_background_color(Color::RGB(INK));
-    let number = Format::new().set_num_format(MONEY);
-    let info = Format::new().set_font_color(Color::RGB(0x566666));
-    ws.set_screen_gridlines(false);
-    for (i, width) in [24., 16., 14., 34., 17., 18., 18., 18., 17., 54.]
-        .into_iter()
-        .enumerate()
-    {
-        ws.set_column_width(i as u16, width)?;
-    }
-    ws.merge_range(0, 0, 0, 9, audit.label(), &title)?;
-    ws.merge_range(
-        1,
-        0,
-        1,
-        9,
-        &format!(
-            "{}  ·  {}  ·  원장 마지막 거래일 {}  ·  잔액 0원 제외 {}건",
-            report.company,
-            report.period.label(),
-            report.latest.map_or("없음".into(), |d| d.to_string()),
-            report.zero
-        ),
-        &info,
-    )?;
-    let mut top = 2;
-    for note in &report.coverage {
-        ws.merge_range(top, 0, top, 9, note, &info)?;
-        top += 1;
-    }
-    if let Some(name) = raw_ledger.first() {
-        ws.write_url(top, 0, local_url(name, "A1", "원본원장 보기"))?;
-    }
-    if let Some(name) = raw_openings.first() {
-        ws.write_url(top, 3, local_url(name, "A1", "원본 초기이월 보기"))?;
-    }
-    if audit == Audit::Anomaly && !report.unassigned.is_empty() {
-        let caption = format!("코드 없는 전표 {}건", report.unassigned.len());
-        ws.write_url(top, 6, local_url("코드_없는_전표", "A1", &caption))?;
-    }
-    let truncation_count: usize = chosen.iter().map(|row| row.truncations.len()).sum();
-    if truncation_count != 0 {
-        let caption = format!("절사 차액 확인 {truncation_count}건");
-        ws.write_url(top, 8, local_url("절사_차액", "A1", &caption))?;
-    }
-    top += 2;
-    let categories: Vec<_> = Category::ALL
-        .into_iter()
-        .filter(|&category| audit.includes(category))
-        .collect();
-    let labels = std::iter::once("계정과목")
-        .chain(categories.iter().map(|c| c.name()))
-        .chain(["대상 건수"]);
-    ws.write_row_with_format(top, 0, labels, &header)?;
-    for account in report.balances.keys() {
-        top += 1;
-        ws.write_string(top, 0, account.name())?;
-        let mut count = 0;
-        for (i, &category) in categories.iter().enumerate() {
-            let n = chosen
-                .iter()
-                .filter(|r| &r.vendor.account == account && r.category == category)
-                .count();
-            ws.write_number(top, i as u16 + 1, n as f64)?;
-            count += n;
-        }
-        ws.write_number(top, categories.len() as u16 + 1, count as f64)?;
-    }
-    top += 2;
-    ws.write_row_with_format(
-        top,
-        0,
-        [
-            "유형",
-            "계정과목",
-            "코드",
-            "거래처",
-            "기초이월 잔액",
-            "직전월 이전분",
-            "직전월분",
-            "마감월분",
-            "최종 잔액",
-            "분류 근거",
-        ],
-        &header,
-    )?;
-    ws.set_freeze_panes(top + 1, 0)?;
-    ws.autofilter(top, 0, top + chosen.len() as u32, 9)?;
-    for (i, row) in chosen.iter().enumerate() {
-        let r = top + i as u32 + 1;
-        ws.write_row(
-            r,
-            0,
-            [
-                row.category.name(),
-                row.vendor.account.name(),
-                &row.vendor.code,
-            ],
-        )?;
-        ws.write_url(r, 3, local_url(&names[i], "A1", &row.vendor.name))?;
-        for (k, value) in row.buckets.iter().copied().chain([row.balance]).enumerate() {
-            ws.write_number_with_format(r, 4 + k as u16, value as f64, &number)?;
-        }
-        ws.write_string(r, 9, &row.reason)?;
-    }
-    Ok(())
-}
-
-fn evidence_sheet(
-    wb: &mut Workbook,
-    chosen: &[&ResultRow],
-    raw_ledger: &[String],
-    raw_openings: &[String],
-) -> Result<()> {
-    let ws = wb.add_worksheet();
-    ws.set_name("잔액_확인근거")?;
-    ws.set_screen_gridlines(false);
-    let header = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(INK))
-        .set_font_color(Color::White);
-    let won = Format::new().set_num_format(MONEY);
-    for (i, width) in [17., 14., 31., 16., 44., 18., 18., 48., 20.]
-        .into_iter()
-        .enumerate()
-    {
-        ws.set_column_width(i as u16, width)?;
-    }
-    ws.write_row_with_format(
-        0,
-        0,
-        [
-            "계정과목",
-            "코드",
-            "거래처",
-            "날짜",
-            "적요",
-            "발생·정산액",
-            "미정산 금액",
-            "대응 근거",
-            "원본 행",
-        ],
-        &header,
-    )?;
-    ws.set_freeze_panes(1, 0)?;
-    let mut target = 1;
-    for row in chosen {
-        for e in &row.evidence {
-            ws.write_row(
-                target,
-                0,
-                [
-                    row.vendor.account.name(),
-                    &row.vendor.code,
-                    &row.vendor.name,
-                ],
-            )?;
-            if let Some(day) = e.date {
-                ws.write_string(target, 3, day.to_string())?;
-            }
-            ws.write_string(target, 4, &e.memo)?;
-            ws.write_number_with_format(target, 5, e.amount as f64, &won)?;
-            if e.remaining != 0 {
-                ws.write_number_with_format(target, 6, e.remaining as f64, &won)?;
-            }
-            ws.write_string(target, 7, &e.note)?;
-            let names = if e.opening { raw_openings } else { raw_ledger };
-            ws.write_url(
-                target,
-                8,
-                local_url(
-                    &names[e.source.sheet],
-                    &format!("A{}", e.source.row),
-                    &format!("{}행", e.source.row),
-                ),
-            )?;
-            target += 1;
-        }
-    }
-    if target > 1 {
-        ws.autofilter(0, 0, target - 1, 8)?;
-    }
-    Ok(())
-}
-
-fn unassigned_sheet(wb: &mut Workbook, report: &Report, raw_ledger: &[String]) -> Result<()> {
-    let ws = wb.add_worksheet();
-    ws.set_name("코드_없는_전표")?;
-    ws.set_screen_gridlines(false);
-    let header = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(INK))
-        .set_font_color(Color::White);
-    let number = Format::new().set_num_format(MONEY);
-    for (col, width) in [18., 15., 34., 42., 17., 17., 17., 22.]
-        .into_iter()
-        .enumerate()
-    {
-        ws.set_column_width(col as u16, width)?;
-    }
-    ws.write_row_with_format(
-        0,
-        0,
-        [
-            "계정과목",
-            "날짜",
-            "원장 거래처명",
-            "적요",
-            "차변",
-            "대변",
-            "계정 원장 잔액",
-            "원본 행",
-        ],
-        &header,
-    )?;
-    for (i, entry) in report.unassigned.iter().enumerate() {
-        let row = i as u32 + 1;
-        let tx = &entry.transaction;
-        ws.write_string(row, 0, entry.account.name())?;
-        ws.write_string(row, 1, tx.date.to_string())?;
-        ws.write_row(row, 2, [&entry.name, &tx.memo])?;
-        for (column, amount) in [(4, tx.debit), (5, tx.credit), (6, entry.balance)] {
-            ws.write_number_with_format(row, column, amount as f64, &number)?;
-        }
-        let cell = format!("A{}", tx.source.row);
-        let caption = format!(
-            "{} {}행",
-            report.source_sheet_name(tx.source),
-            tx.source.row
-        );
-        ws.write_url(
-            row,
-            7,
-            local_url(&raw_ledger[tx.source.sheet], &cell, &caption),
-        )?;
-    }
-    ws.set_freeze_panes(1, 0)?;
-    ws.autofilter(0, 0, report.unassigned.len() as u32, 7)?;
-    Ok(())
-}
-
-fn truncations_sheet(
-    workbook: &mut Workbook,
-    chosen: &[&ResultRow],
-    raw_ledger: &[String],
-    raw_openings: &[String],
-) -> Result<()> {
-    let ws = workbook.add_worksheet();
-    ws.set_name("절사_차액")?;
-    ws.set_screen_gridlines(false);
-    let header = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(INK))
-        .set_font_color(Color::White);
-    let money = Format::new().set_num_format(MONEY);
-    for (col, width) in [18., 14., 32., 18., 18., 16., 30., 27.]
-        .into_iter()
-        .enumerate()
-    {
-        ws.set_column_width(col as u16, width)?;
-    }
-    ws.write_row_with_format(
-        0,
-        0,
-        [
-            "계정과목",
-            "코드",
-            "거래처",
-            "발생액",
-            "지급액",
-            "차액",
-            "발생 원본",
-            "지급 원본",
-        ],
-        &header,
-    )?;
-    let mut target = 1;
-    for row in chosen {
-        for entry in &row.truncations {
-            ws.write_row(
-                target,
-                0,
-                [
-                    row.vendor.account.name(),
-                    &row.vendor.code,
-                    &row.vendor.name,
-                ],
-            )?;
-            for (col, amount) in [entry.accrued, entry.paid, entry.difference()]
-                .into_iter()
-                .enumerate()
-            {
-                ws.write_number_with_format(target, 3 + col as u16, amount as f64, &money)?;
-            }
-            for (col, posting) in [(6, &entry.charges[0]), (7, &entry.payment)] {
-                let sheets = if posting.date.is_some() {
-                    raw_ledger
-                } else {
-                    raw_openings
-                };
-                let date = posting
-                    .date
-                    .map_or("전기이월".to_owned(), |day| day.to_string());
-                let mut caption = format!("{date} · {}행", posting.source.row);
-                if col == 6 && entry.charges.len() > 1 {
-                    write!(&mut caption, " 외 {}건", entry.charges.len() - 1)?;
-                }
-                ws.write_url(
-                    target,
-                    col,
-                    local_url(
-                        &sheets[posting.source.sheet],
-                        &format!("A{}", posting.source.row),
-                        &caption,
-                    ),
-                )?;
-            }
-            target += 1;
-        }
-    }
-    ws.set_freeze_panes(1, 0)?;
-    ws.autofilter(0, 0, target - 1, 7)?;
-    Ok(())
-}
-
-pub fn excel(report: &Report, chosen: &[&ResultRow], audit: Option<Audit>) -> Result<Vec<u8>> {
+pub fn excel(report: &Report, chosen: &[&ResultRow]) -> Result<Vec<u8>> {
     let mut workbook = Workbook::new();
-    let mut used: BTreeSet<String> = [
-        "요약".into(),
-        "잔액_확인근거".into(),
-        "코드_없는_전표".into(),
-        "절사_차액".into(),
-    ]
-    .into_iter()
-    .collect();
-    let raw_ledger: Vec<_> = report
-        .ledger
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            sheet_name(
-                &if i == 0 {
-                    "원본원장".into()
-                } else {
-                    format!("원본원장_{}", i + 1)
-                },
-                &mut used,
-            )
-        })
-        .collect();
-    let raw_openings: Vec<_> = report
-        .openings
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            sheet_name(
-                &if i == 0 {
-                    "원본_초기이월".into()
-                } else {
-                    format!("원본_초기이월_{}", i + 1)
-                },
-                &mut used,
-            )
-        })
-        .collect();
-    let names: Vec<_> = chosen
-        .iter()
-        .map(|row| {
-            sheet_name(
-                &format!(
-                    "{} {} {}",
-                    row.vendor.code,
-                    row.vendor.account.key(),
-                    row.vendor.name
-                ),
-                &mut used,
-            )
-        })
-        .collect();
-
-    if let Some(audit) = audit {
-        workbook_summary(
-            workbook.add_worksheet().set_name("요약")?,
-            report,
-            audit,
-            chosen,
-            &names,
-            &raw_ledger,
-            &raw_openings,
-        )?;
-    }
-    for (row, name) in chosen.iter().zip(names) {
+    let mut used = BTreeSet::new();
+    for row in chosen {
+        let vendor = &row.vendor;
+        let name = format!("{} {} {}", vendor.code, vendor.account.key(), vendor.name);
         let ws = workbook.add_worksheet();
-        ws.set_name(&name)?;
-        ledger_sheet(
-            ws,
-            report,
-            row,
-            audit.map(|_| (raw_ledger.as_slice(), raw_openings.as_slice())),
-        )?;
-    }
-    if audit.is_some() {
-        if audit == Some(Audit::Anomaly) && !report.unassigned.is_empty() {
-            unassigned_sheet(&mut workbook, report, &raw_ledger)?;
-        }
-        evidence_sheet(&mut workbook, chosen, &raw_ledger, &raw_openings)?;
-        if chosen.iter().any(|row| !row.truncations.is_empty()) {
-            truncations_sheet(&mut workbook, chosen, &raw_ledger, &raw_openings)?;
-        }
-        for (sheet, name) in report
-            .ledger
-            .iter()
-            .zip(&raw_ledger)
-            .chain(report.openings.iter().zip(&raw_openings))
-        {
-            workbook_sheet(&mut workbook, name, sheet)?;
-        }
+        ws.set_name(sheet_name(&name, &mut used))?;
+        ledger_sheet(ws, report, row)?;
     }
     Ok(workbook.save_to_buffer()?)
 }
@@ -902,7 +392,7 @@ pub fn print_html(report: &Report, chosen: &[&ResultRow]) -> String {
 mod tests {
     use super::*;
     use crate::fixture::{self, OPENING, RECENT, TRUNCATED};
-    use calamine::{Reader, open_workbook_auto_from_rs};
+    use calamine::{Data, Reader, open_workbook_auto_from_rs};
     use std::io::Cursor;
 
     type Book = calamine::Sheets<Cursor<Vec<u8>>>;
@@ -942,7 +432,7 @@ mod tests {
     fn delivery_workbook_holds_only_the_chosen_ledgers() -> anyhow::Result<()> {
         let report = report("검증 거래처")?;
         let chosen = rows(&report, &[RECENT, OPENING, TRUNCATED]);
-        let mut book = open(excel(&report, &chosen, None)?)?;
+        let mut book = open(excel(&report, &chosen)?)?;
         assert_eq!(
             book.sheet_names(),
             [
@@ -1006,99 +496,6 @@ mod tests {
                 [Data::Float(750_200.0), Data::Float(750_000.0), Data::Empty]
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn anomaly_workbook_adds_codeless_postings_and_truncations() -> anyhow::Result<()> {
-        let report = report("검증 거래처")?;
-        let chosen = rows(&report, &[TRUNCATED]);
-        let mut book = open(excel(&report, &chosen, Some(Audit::Anomaly))?)?;
-        assert_eq!(
-            book.sheet_names(),
-            [
-                "요약",
-                "000456 112 절사 거래처",
-                "코드_없는_전표",
-                "잔액_확인근거",
-                "절사_차액",
-                "원본원장",
-                "원본_초기이월",
-            ]
-        );
-
-        assert_eq!(cell(&mut book, "요약", 0, 0), text("이상거래 거래처원장"));
-        let range = book.worksheet_range("요약")?;
-        let vendor_row = range
-            .rows()
-            .position(|row| row.get(2) == Some(&text("000456")))
-            .expect("summary lists the vendor");
-        let row = &range.rows().nth(vendor_row).unwrap();
-        assert_eq!(row[0], text("이상거래"));
-        assert_eq!(row[1], text("공사미수금"));
-        assert_eq!(row[3], text("절사 거래처"));
-        assert_eq!(row[8], Data::Float(200.0));
-
-        let sheet = "코드_없는_전표";
-        assert_eq!(cell(&mut book, sheet, 1, 0), text("공사미수금"));
-        assert_eq!(cell(&mut book, sheet, 1, 1), text("2026-11-30"));
-        assert_eq!(cell(&mut book, sheet, 1, 3), text("코드 없는 전표"));
-        assert_eq!(cell(&mut book, sheet, 1, 5), Data::Float(100.0));
-        assert_eq!(cell(&mut book, sheet, 1, 6), Data::Float(900.0));
-        assert_eq!(cell(&mut book, sheet, 1, 7), text("Sheet1 10행"));
-
-        let sheet = "절사_차액";
-        let amounts: Vec<_> = (3..6).map(|col| cell(&mut book, sheet, 1, col)).collect();
-        assert_eq!(
-            amounts,
-            [
-                Data::Float(750_200.0),
-                Data::Float(750_000.0),
-                Data::Float(200.0)
-            ]
-        );
-        assert_eq!(cell(&mut book, sheet, 1, 6), text("2026-11-30 · 11행"));
-        assert_eq!(cell(&mut book, sheet, 1, 7), text("2026-11-30 · 12행"));
-
-        // The raw source sheets keep their original cell positions.
-        assert_eq!(cell(&mut book, "원본원장", 10, 1), text("절사 검증용 거래"));
-        assert_eq!(cell(&mut book, "원본_초기이월", 2, 4), Data::Float(5000.0));
-        Ok(())
-    }
-
-    #[test]
-    fn typed_workbook_omits_anomaly_only_sheets() -> anyhow::Result<()> {
-        let report = report("검증 거래처")?;
-        let chosen: Vec<_> = report
-            .rows
-            .iter()
-            .filter(|row| row.category != Category::Review)
-            .collect();
-        let mut book = open(excel(&report, &chosen, Some(Audit::Typed))?)?;
-        assert_eq!(
-            book.sheet_names(),
-            [
-                "요약",
-                "000789 112 검증 거래처",
-                "000123 108 이월 거래처",
-                "잔액_확인근거",
-                "원본원장",
-                "원본_초기이월",
-            ]
-        );
-        let evidence = book.worksheet_range("잔액_확인근거")?;
-        let notes: Vec<_> = evidence
-            .rows()
-            .skip(1)
-            .map(|row| (row[1].to_string(), row[8].to_string()))
-            .collect();
-        assert_eq!(
-            notes,
-            [
-                ("000789".into(), "9행".into()),
-                ("000123".into(), "3행".into())
-            ]
-        );
         Ok(())
     }
 

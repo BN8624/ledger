@@ -108,7 +108,6 @@ pub struct Location {
 pub struct RawSheet {
     pub name: String,
     pub row_offset: usize,
-    pub col_offset: usize,
     pub rows: Vec<Vec<Data>>,
 }
 
@@ -166,30 +165,6 @@ pub enum Category {
     Review,
 }
 
-impl Category {
-    pub const ALL: [Self; 4] = [Self::Recent, Self::TwoMonths, Self::Opening, Self::Review];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Recent => "마감월 발생분",
-            Self::TwoMonths => "두 달 뒤 정산",
-            Self::Opening => "기초이월 그대로",
-            Self::Review => "이상거래",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct Evidence {
-    pub source: Location,
-    pub opening: bool,
-    pub date: Option<NaiveDate>,
-    pub memo: String,
-    pub amount: i64,
-    pub remaining: i64,
-    pub note: String,
-}
-
 #[derive(Debug)]
 pub struct PostingReference {
     pub source: Location,
@@ -216,6 +191,5 @@ pub struct ResultRow {
     pub balance: i64,
     pub buckets: [i64; 4],
     pub reason: String,
-    pub evidence: Vec<Evidence>,
     pub truncations: Vec<Truncation>,
 }

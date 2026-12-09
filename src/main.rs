@@ -20,7 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use model::{PostingReference, ResultRow};
-use output::{Audit, Report};
+use output::Report;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -307,28 +307,6 @@ fn selected<'a>(report: &'a Report, selection: &Selection) -> Api<Vec<&'a Result
     Ok(found)
 }
 
-fn audit_xlsx(report: &Report, group: &str) -> Api<(Vec<u8>, String)> {
-    let audit = match group {
-        "typed" => Audit::Typed,
-        "anomaly" => Audit::Anomaly,
-        _ => return Err(ApiError::bad("결과 엑셀 유형을 확인하세요.")),
-    };
-    let rows: Vec<_> = report
-        .rows
-        .iter()
-        .filter(|r| audit.includes(r.category))
-        .collect();
-    let bytes = output::excel(report, &rows, Some(audit)).map_err(ApiError::internal)?;
-    Ok((
-        bytes,
-        format!(
-            "{}_{}.xlsx",
-            audit.label(),
-            report.period.end.format("%Y-%m")
-        ),
-    ))
-}
-
 fn ledger_xlsx(report: &Report, selection: &Selection) -> Api<(Vec<u8>, String)> {
     let chosen = selected(report, selection)?;
     let first = &chosen[0].vendor;
@@ -354,7 +332,7 @@ fn ledger_xlsx(report: &Report, selection: &Selection) -> Api<(Vec<u8>, String)>
         "선택_거래처원장".into()
     };
     let name = format!("{stem}_{}.xlsx", report.period.end.format("%Y-%m"));
-    let bytes = output::excel(report, &chosen, None).map_err(ApiError::internal)?;
+    let bytes = output::excel(report, &chosen).map_err(ApiError::internal)?;
     Ok((bytes, name))
 }
 
@@ -585,18 +563,6 @@ mod tests {
         let (_, name) = ledger_xlsx(&report, &selection(&[RECENT, OPENING])).unwrap();
         assert_eq!(name, "선택_거래처원장_2026-11.xlsx");
 
-        // Each review workbook holds only its own group's vendor ledgers.
-        let (bytes, name) = audit_xlsx(&report, "typed").unwrap();
-        assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
-        let typed = sheets(bytes);
-        assert!(typed.contains(&"000789 112 검증 거래처".into()));
-        assert!(!typed.contains(&"000456 112 절사 거래처".into()));
-        let (bytes, name) = audit_xlsx(&report, "anomaly").unwrap();
-        assert_eq!(name, "이상거래 거래처원장_2026-11.xlsx");
-        let anomaly = sheets(bytes);
-        assert!(anomaly.contains(&"000456 112 절사 거래처".into()));
-        assert!(!anomaly.contains(&"000789 112 검증 거래처".into()));
-
         let html = print_page(&report, &selection(&[RECENT])).unwrap();
         assert!(html.contains("[000789] 검증 거래처"));
     }
@@ -638,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires scripts/large-fixture.py output"]
-    async fn large_upload_and_audit_workbook() -> anyhow::Result<()> {
+    async fn large_upload_and_export() -> anyhow::Result<()> {
         let app = App::default();
         let [ledger, opening] = fixture::large_books()?;
         let (status, report) = send(&app, upload(&[&ledger, &opening])).await;
@@ -648,8 +614,9 @@ mod tests {
         assert_eq!(report["zero"], 1000);
         assert_eq!(report["rows"][0]["balance"], fixture::LARGE_BALANCE);
         let report = find_report(&app, report["id"].as_str().unwrap()).unwrap();
-        let (bytes, name) = audit_xlsx(&report, "typed").unwrap();
-        assert_eq!(name, "유형별 거래처원장_2026-11.xlsx");
+        let every: Vec<_> = report.rows.iter().map(|row| row.vendor.key()).collect();
+        let (bytes, name) = ledger_xlsx(&report, &Selection { keys: every }).unwrap();
+        assert_eq!(name, fixture::LARGE_EXPORT);
         fixture::check_large_export(bytes)
     }
 
@@ -704,10 +671,6 @@ mod tests {
                 bad,
                 "선택한 거래처원장을 현재 검토에서 찾을 수 없습니다.".into()
             )
-        );
-        assert_eq!(
-            rejected(audit_xlsx(&report, "other")),
-            (bad, "결과 엑셀 유형을 확인하세요.".into())
         );
     }
 

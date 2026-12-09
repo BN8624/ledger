@@ -205,9 +205,6 @@ function drawRows() {
     tab.setAttribute('aria-pressed', String(tab.dataset.view === state.view));
   }
   const unassigned = state.view === 'unassigned';
-  for (const button of document.querySelectorAll('[data-audit]')) {
-    button.hidden = button.dataset.audit !== (unassigned ? 'anomaly' : state.view);
-  }
   $('registered-panel').hidden = unassigned;
   $('unassigned-panel').hidden = !unassigned;
   if (unassigned) return;
@@ -414,10 +411,6 @@ async function save(command, fields) {
 
 async function printLedgers(keys) {
   if (keys.length) await desktopCommand('print', { keys });
-}
-
-for (const button of document.querySelectorAll('[data-audit]')) {
-  button.addEventListener('click', withBusy(button, () => save('save_audit', { group: button.dataset.audit })));
 }
 
 function act(buttonId, action) {
